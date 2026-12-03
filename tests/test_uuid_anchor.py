@@ -46,7 +46,7 @@ def test_normal_price_writeback():
     with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as f:
         path = f.name
     try:
-        write_quotation_with_uuid(items, path, "T1")
+        write_quotation_with_uuid(items, path, "T1", currency="USD", price_unit="USD/PC")
 
         wb = load_workbook(path)
         ws = wb.active
@@ -90,7 +90,7 @@ def test_writeback_after_row_insertion():
     with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as f:
         path = f.name
     try:
-        write_quotation_with_uuid(items, path, "T1")
+        write_quotation_with_uuid(items, path, "T1", currency="USD", price_unit="USD/PC")
 
         wb = load_workbook(path)
         ws = wb.active
@@ -141,7 +141,7 @@ def test_writeback_with_missing_uuid():
     with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as f:
         path = f.name
     try:
-        write_quotation_with_uuid(items, path, "T1")
+        write_quotation_with_uuid(items, path, "T1", currency="USD", price_unit="USD/PC")
 
         # Now create a model with a different uuid for item 3
         model = _make_model(_make_items())
@@ -168,7 +168,8 @@ def test_writeback_with_missing_uuid():
         wb.close()
 
         result = update_prices(model, path)
-        assert result["updated"] == 2
+        assert result["updated"] == 0
+        assert all(item.unit_price is None for item in model.items)
         assert len(result["errors"]) >= 1
     finally:
         Path(path).unlink(missing_ok=True)
@@ -199,3 +200,51 @@ def test_missing_price_column_raises_instead_of_fallback():
             update_prices(model, path)
     finally:
         Path(path).unlink(missing_ok=True)
+
+
+def test_quote_uses_exact_price_header_anywhere_on_anchor_row(tmp_path):
+    model = _make_model(_make_items())
+    path = tmp_path / "quote.xlsx"
+    write_quotation_with_uuid(model.items, path, "T1", currency="USD", price_unit="USD/PC")
+    wb = load_workbook(path)
+    ws = wb.active
+    anchor = next(cell for row in ws for cell in row if cell.value == "__item_uuid__")
+    header = anchor.row
+    new_col = anchor.column + 2
+    ws.cell(header, new_col, ws.cell(header, 6).value)
+    ws.cell(header, 6, "Previous Price")
+    for i, row in enumerate(range(header + 1, header + 4), 1):
+        ws.cell(row, 6, 1)
+        ws.cell(row, new_col, 10 * i)
+    wb.save(path)
+    assert update_prices(model, path)["updated"] == 3
+    assert [item.unit_price for item in model.items] == [10, 20, 30]
+
+
+def test_quote_rejects_duplicate_conflicting_and_missing_current_prices(tmp_path):
+    import pytest
+    from trade_pipeline.pipeline.price_updater import PriceUpdateError
+
+    model = _make_model(_make_items())
+    model.items[0].unit_price = 123
+    path = tmp_path / "quote.xlsx"
+    write_quotation_with_uuid(model.items, path, "T1", currency="USD", price_unit="USD/PC")
+    wb = load_workbook(path)
+    ws = wb.active
+    anchor = next(cell for row in ws for cell in row if cell.value == "__item_uuid__")
+    ws.cell(anchor.row, anchor.column + 1, "Unit Price (USD/PC)")
+    wb.save(path)
+    with pytest.raises(PriceUpdateError, match="唯一"):
+        update_prices(model, path)
+    ws.cell(anchor.row, anchor.column + 1).value = None
+    ws.cell(anchor.row, 6, "Unit Price (EUR/KG)")
+    wb.save(path)
+    with pytest.raises(PriceUpdateError, match="币种"):
+        update_prices(model, path)
+    ws.cell(anchor.row, 6, "Unit Price (USD/PC)")
+    ws.cell(anchor.row + 1, 6).value = None
+    ws.cell(anchor.row + 2, 6).value = 99
+    wb.save(path)
+    result = update_prices(model, path)
+    assert result["updated"] == 0 and result["errors"]
+    assert [item.unit_price for item in model.items] == [123, None, None]

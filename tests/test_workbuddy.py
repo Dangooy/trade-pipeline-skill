@@ -196,10 +196,12 @@ def test_formal_confirmation_expires_when_inputs_change(formal_order, capsys, ch
     assert sorted(path.name for path in model.parent.glob("*.xlsx")) == ["quotation.xlsx"]
 
 
-def test_formal_confirmed_order_writes_pi_ci_and_pl(formal_order, capsys, monkeypatch):
+def test_legacy_quote_only_issues_pi_and_routes_shipping_documents_to_actuals(formal_order, capsys, monkeypatch):
     from workbuddy.scripts.formal import review_and_write
 
-    documents = ("pi", "ci", "pl")
+    shipping = _approval(formal_order, capsys, documents=("pi", "ci", "pl"))
+    assert not shipping["核对编号"] and "出货资料" in str(shipping["预检待处理"])
+    documents = ("pi",)
     approval = _approval(formal_order, capsys, documents=documents)
     model = formal_order[-1]
     original = model.read_bytes()
@@ -215,7 +217,7 @@ def test_formal_confirmed_order_writes_pi_ci_and_pl(formal_order, capsys, monkey
     assert next((model.parent / ".workbuddy-backups").glob("*.bak")).read_bytes() == original
     assert formal_order[0].read_bytes() == config_bytes
     assert formal_order[1].read_bytes() == quotation_bytes
-    assert _formal_files(model) == ["TEST01_ci.xlsx", "TEST01_pi.xlsx", "TEST01_pl.xlsx"]
+    assert _formal_files(model) == ["TEST01_pi.xlsx"]
     assert json.loads(model.read_bytes())["items"][0]["unit_price"] == 28.5
     workbook = load_workbook(model.parent / "TEST01_pi.xlsx")
     values = {cell.value for row in workbook.active for cell in row}

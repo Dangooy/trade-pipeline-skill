@@ -17,7 +17,7 @@ from .base_writer import (
     BaseWriter, sc as _sc, mc as _mc, brd as _brd, rh as _rh,
     wrapped_row_height as _wrapped_height, set_print_layout as _set_print_layout,
 )
-from ..models.amounts import amount_formula, PricingMode
+from ..models.amounts import amount_formula, check_terms_currency, document_basis, invoice_quantity_unit, item_amount
 from ..models.order_model import effective_weight_kg
 
 CALIBRI = "Calibri"
@@ -150,28 +150,14 @@ class PIWriter(BaseWriter):
 
         # ── 列头区 ──────────────────────────────────────────
 
-        # 判断是吨还是件。price_unit/currency 与 quote_writer 一致地兜底:
-        # assembler 的 .get() 默认值不覆盖显式 null(LLM 返回 null 可达),
-        # 此前 PI 无兜底会 AttributeError 崩溃(quote 有 or 兜底,两单不一致)。
-        pu = model.order.price_unit or "CNY/MPCS"
-        currency = model.order.currency or "CNY"
-        is_weight_format = model.order.format == "washers_mar"
-        is_per_ton = PricingMode.from_price_unit(pu) is PricingMode.PER_TON
-
-        if is_weight_format or is_per_ton:
-            qty_label = "Qty (tons)"
-            price_label = f"Unit Price\n({pu})"
-            price_fmt = "#,##0.00"
-            qty_fmt = "#,##0.00"
-        else:
-            qty_label = "Qty (pcs)"
-            price_label = f"Unit Price\n({pu})"
-            price_fmt = "#,##0.00"
-            qty_fmt = "#,##0"
-
-        if quantity_unit:
-            qty_label = f"Qty ({quantity_unit})"
-            qty_fmt = "#,##0" if quantity_unit == "pcs" else "#,##0.00"
+        basis = document_basis(model.order.price_unit, model.order.currency, items)
+        check_terms_currency(self.terms, basis)
+        currency = basis.currency
+        unit = invoice_quantity_unit(items, quantity_unit)
+        qty_label = f"Qty ({unit})"
+        qty_fmt = "#,##0" if unit == "pcs" else "#,##0.00####"
+        price_label = f"Unit Price\n({basis.label})"
+        price_fmt = "#,##0.00########"
         from openpyxl.styles import PatternFill
         hdr_fill = PatternFill("solid", fgColor="1F3864")
         hdr_font = _fnt(CALIBRI, 10, bold=True, color="FFFFFF")
@@ -241,6 +227,7 @@ class PIWriter(BaseWriter):
             # 此前 weight_kg 缺失时把 kg_mpcs(每千件重)原值写入本列,
             # 吨计价金额公式 =M/1000*N 随之按错误单位计算。
             weight = effective_weight_kg(item)
+            item_amount(basis, item, weight)
             _sc(ws, R, 13, value=weight,
                 font=_fnt(CALIBRI, 11), align=_aln("right"),
                 border=_brd(left="thin", right="thin"),
@@ -256,7 +243,7 @@ class PIWriter(BaseWriter):
             # 列：L=quantity, M=weight, N=unit_price
             col_M = get_column_letter(13)
             formula = amount_formula(
-                pu,
+                basis,
                 qty_cell=f"{col_L}{R}",
                 weight_cell=f"{col_M}{R}",
                 price_cell=f"{col_N}{R}",

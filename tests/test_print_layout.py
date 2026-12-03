@@ -396,12 +396,22 @@ class PrintCase:
         from openpyxl import Workbook
         book = Workbook()
         book.active.title = "Quote"
-        book.active.append(["Description", "Qty", "Unit", "Price"])
-        for item in fixture(count)["items"]:
-            book.active.append([item["description"], item["quantity"], item["unit"], item["unit_price"]])
+        self.data = fixture(count)
+        fields = ("description", "quantity", "unit", "unit_price", "spec", "material", "finish", "quoted_weight_kg")
+        book.active.append(["Description", "Qty", "Unit", "Unit Price (CNY/MPCS)", "Spec",
+                            "Material", "Finish", "Net Weight (kg)"])
+        for index, item in enumerate(self.data["items"], 1):
+            book.active.append([item.get(key) for key in fields])
+            for col, key in zip("ABCDEFGH", fields):
+                if key in item:
+                    self.data["evidence"][f"items.{index}.{key}"] = ["source", f"Quote!{col}{index+1}"]
+        terms = book.create_sheet("Terms")
+        for key, value in self.data["details"].items():
+            terms.append([key, value])
+            self.data["evidence"][f"details.{key}"] = ["source", f"Terms!B{terms.max_row}"]
+        self.data["evidence"]["details.price_unit"] = ["source", "Quote!D1"]
         book.save(self.source)
         book.close()
-        self.data = fixture(count)
 
     def call(self, action, documents, **kwargs):
         self.input.write_text(json.dumps(self.data, ensure_ascii=False), encoding="utf-8")

@@ -93,10 +93,10 @@ def _find_data_row(ws, marker):
 # ── price_unit=None / currency=None 兜底 ─────────────────────────
 
 
-def test_pi_survives_null_price_unit_and_currency():
+def test_unpriced_pi_draft_survives_null_price_unit_and_currency():
     # LLM 返回显式 null 时 assembler 的 .get 默认值不生效，
     # 此前 PI 直接 AttributeError 崩溃
-    model = make_resolved_model(with_prices=True)
+    model = make_resolved_model(with_prices=False)
     model.order.price_unit = None
     model.order.currency = None
     with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as f:
@@ -248,7 +248,7 @@ def test_quote_amount_formula_flat_mode():
         wb = load_workbook(path)
         ws = wb.active
         r = result["data_start_row"]
-        assert ws.cell(r, 7).value == f"=E{r}*F{r}"
+        assert ws.cell(r, 7).value == f"=ROUND(E{r}*F{r},2)"
     finally:
         Path(path).unlink(missing_ok=True)
 
@@ -256,6 +256,7 @@ def test_quote_amount_formula_flat_mode():
 def test_quote_amount_formula_per_mille_mode():
     model = make_resolved_model(with_prices=True, with_weights=False)
     model.order.price_unit = "CNY/MPCS"
+    model.order.currency = "CNY"
     with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as f:
         path = f.name
     try:
@@ -263,7 +264,7 @@ def test_quote_amount_formula_per_mille_mode():
         wb = load_workbook(path)
         ws = wb.active
         r = result["data_start_row"]
-        assert ws.cell(r, 7).value == f"=E{r}/1000*F{r}"
+        assert ws.cell(r, 7).value == f"=ROUND(E{r}/1000*F{r},2)"
     finally:
         Path(path).unlink(missing_ok=True)
 

@@ -124,6 +124,10 @@ def _find_qty_header_row(ws):
 def test_ci_ton_qty_two_decimals():
     model = make_resolved_model(with_prices=True)
     model.order.format = "washers_mar"
+    model.order.price_unit = "USD/TON"
+    for item in model.items:
+        item.unit = "tons"
+        item.quantity = item.weight_kg / 1000
     with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as f:
         path = f.name
     try:
@@ -134,7 +138,7 @@ def test_ci_ton_qty_two_decimals():
         for r in range(1, ws.max_row + 1):
             if isinstance(ws.cell(r, 14).value, (int, float)) and ws.cell(r, 3).value:
                 fmt = ws.cell(r, 14).number_format
-                assert fmt == "#,##0.00", f"吨计价数量格式仍为 {fmt}"
+                assert fmt == "#,##0.00####", f"吨计价数量格式仍为 {fmt}"
                 return
         raise AssertionError("no qty data row found")
     finally:
@@ -159,8 +163,8 @@ def test_ci_pcs_qty_stays_integer():
         Path(path).unlink(missing_ok=True)
 
 
-def test_ci_per_ton_price_unit_also_two_decimals():
-    # format=standard 但 price_unit 含 TON:吨计价同样需要两位小数
+def test_ci_per_ton_price_does_not_relabel_piece_quantity():
+    # The rate is per tonne, the ordered quantity is still in pieces.
     model = make_resolved_model(with_prices=True)
     model.order.price_unit = "USD/TON"
     with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as f:
@@ -171,7 +175,7 @@ def test_ci_per_ton_price_unit_also_two_decimals():
         ws = wb.active
         for r in range(1, ws.max_row + 1):
             if isinstance(ws.cell(r, 14).value, (int, float)) and ws.cell(r, 3).value:
-                assert ws.cell(r, 14).number_format == "#,##0.00"
+                assert ws.cell(r, 14).number_format == "#,##0"
                 return
     finally:
         Path(path).unlink(missing_ok=True)

@@ -4,7 +4,13 @@ pipeline/price_updater.py — 报价单单价回写（item_uuid 锚点定位）
 禁止使用行号/header offset 方式回写。
 通过扫描隐藏列的 item_uuid 定位每行，再读取对应单价列。
 """
+import math
+import re
+from unicodedata import normalize
+
 from openpyxl import load_workbook
+
+from trade_pipeline.models.amounts import PricingError, parse_price_unit
 
 UUID_COL_HEADER = "__item_uuid__"
 
@@ -14,34 +20,36 @@ class PriceUpdateError(Exception):
     pass
 
 
-def _find_uuid_column(ws) -> int | None:
-    """扫描第一行~第 20 行，找到含 UUID_COL_HEADER 的列"""
-    for row in range(1, min(ws.max_row + 1, 21)):
-        for col in range(1, ws.max_column + 1):
-            val = ws.cell(row, col).value
-            if val and str(val).strip() == UUID_COL_HEADER:
-                return col
-    return None
+def _find_anchor(ws) -> tuple[int, int]:
+    anchors = [(cell.row, cell.column)
+               for row in ws.iter_rows(max_row=min(ws.max_row, 20)) for cell in row
+               if str(cell.value or "").strip() == UUID_COL_HEADER]
+    if len(anchors) != 1:
+        raise PriceUpdateError(f"报价单需要唯一的 UUID 隐藏列表头（{UUID_COL_HEADER}）。")
+    return anchors[0]
 
 
-def _find_price_column(ws, uuid_col: int) -> int | None:
-    """找到单价列（列头含 'Unit Price' 或 'Price'）。找不到返回 None。
-
-    修复（遗漏4）：原实现找不到时 fallback 到硬编码第 6 列(F)，会在用户
-    调整了报价单列顺序时静默从错误列读数当单价回写——这正是本模块开头
-    禁止的"行号/offset 方式"。改为返回 None，由调用方硬阻断。
-    """
-    for row in range(1, min(ws.max_row + 1, 21)):
-        if ws.cell(row, uuid_col).value == UUID_COL_HEADER:
-            # 同一行扫描其他列找 Price
-            for col in range(1, uuid_col):
-                val = str(ws.cell(row, col).value or "")
-                if "price" in val.lower() and "unit" in val.lower():
-                    return col
-                if "price" in val.lower():
-                    return col
-            break
-    return None
+def _find_price_column(ws, header_row, model) -> int:
+    """Only recognize the writer's exact Unit Price label, never a substring."""
+    candidates = []
+    for cell in ws[header_row]:
+        label = " ".join(normalize("NFKC", str(cell.value or "")).split())
+        match = re.fullmatch(r"(?:Unit Price|本次单价)\s*(?:\(([^()]*)\))?", label, re.I)
+        if match:
+            candidates.append((cell, match.group(1)))
+    if len(candidates) != 1:
+        found = ", ".join(cell.coordinate for cell, _ in candidates) or "无"
+        raise PriceUpdateError(f"需要唯一的本次单价列，候选：{found}。")
+    cell, raw_basis = candidates[0]
+    try:
+        expected = parse_price_unit(model.order.price_unit, currency=model.order.currency)
+        if raw_basis is None:
+            raise PricingError("表头缺少明确的币种和计价单位")
+        if parse_price_unit(raw_basis, currency=expected.currency) != expected:
+            raise PricingError("表头计价单位与订单不一致")
+    except PricingError as exc:
+        raise PriceUpdateError(f"单价列表头 {cell.coordinate}：{exc}") from exc
+    return cell.column
 
 
 def update_prices(model, quotation_path: str) -> dict:
@@ -58,28 +66,20 @@ def update_prices(model, quotation_path: str) -> dict:
     保证:
         即使报价单中插入分组标题行、调整顺序、插入空行，也不会导致单价错位回写。
     """
-    wb = load_workbook(quotation_path, data_only=True)
-    ws = wb.active
+    with_workbook = load_workbook(quotation_path, data_only=True)
+    try:
+        return _update_from_sheet(model, with_workbook.active)
+    finally:
+        with_workbook.close()
 
-    # 找 uuid 列
-    uuid_col = _find_uuid_column(ws)
-    if uuid_col is None:
-        raise PriceUpdateError(
-            f"报价单 '{quotation_path}' 中未找到 uuid 隐藏列 ('{UUID_COL_HEADER}')。"
-            f"请确认该报价单由 quote_writer 生成。"
-        )
 
-    # 找单价列
-    price_col = _find_price_column(ws, uuid_col)
-    if price_col is None:
-        raise PriceUpdateError(
-            f"报价单 '{quotation_path}' 中未找到单价列（列头需含 'Price'）。"
-            f"请确认该报价单由 quote_writer 生成且单价列表头未被删改。"
-        )
+def _update_from_sheet(model, ws):
+    header_row, uuid_col = _find_anchor(ws)
+    price_col = _find_price_column(ws, header_row, model)
 
     # 构建 uuid → Excel 行号映射
     uuid_to_row: dict[str, int] = {}
-    for row in range(1, ws.max_row + 1):
+    for row in range(header_row + 1, ws.max_row + 1):
         cell_val = ws.cell(row, uuid_col).value
         if cell_val and str(cell_val).strip() and str(cell_val).strip() != UUID_COL_HEADER:
             uid = str(cell_val).strip()
@@ -115,25 +115,31 @@ def update_prices(model, quotation_path: str) -> dict:
         )
 
     # 读取单价并回写到 model
-    updated = 0
+    pending = []
     for uid, row_num in uuid_to_row.items():
         if uid not in uuid_to_item:
             continue
         price = ws.cell(row_num, price_col).value
         if price is None or str(price).strip() == "":
-            warnings.append(f"item {uid} (行{row_num}) 单价为空，跳过")
+            if uuid_to_item[uid].unit_price is not None:
+                errors.append(f"item {uid} (行{row_num}) 本次单价为空，不沿用旧价")
+            else:
+                warnings.append(f"item {uid} (行{row_num}) 单价为空，跳过")
             continue
         try:
+            if isinstance(price, bool):
+                raise ValueError("boolean price")
             price_val = float(price)
         except (ValueError, TypeError):
             errors.append(f"item {uid} (行{row_num}) 单价格式非法: '{price}'")
             continue
-        if price_val < 0:
-            errors.append(f"item {uid} (行{row_num}) 单价为负数: {price_val}")
+        if not math.isfinite(price_val) or price_val < 0:
+            errors.append(f"item {uid} (行{row_num}) 单价须为有限非负数: {price_val}")
             continue
 
-        uuid_to_item[uid].unit_price = price_val
-        updated += 1
+        pending.append((uid, price_val))
 
-    wb.close()
-    return {"updated": updated, "errors": errors, "warnings": warnings}
+    if not errors:
+        for uid, price_val in pending:
+            uuid_to_item[uid].unit_price = price_val
+    return {"updated": len(pending) if not errors else 0, "errors": errors, "warnings": warnings}

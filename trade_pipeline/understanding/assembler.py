@@ -113,8 +113,10 @@ def assemble(
     # ── 2. 构建 refs ──
     # 根据实际货币动态选择 format_defaults
     currency = rfq.get("currency", fmt_defaults.get("currency", "CNY"))
-    if fmt == "standard" and currency == "USD":
-        fmt_defaults = config.get("format_defaults", {}).get("standard_usd", fmt_defaults)
+    if fmt == "standard" and currency:
+        fmt_defaults = config.get("format_defaults", {}).get(
+            f"standard_{currency.lower()}", fmt_defaults,
+        )
 
     # fail-loud：format 未配置 seller_id 时直接抛错，不再用硬编码实体名兜底。
     # 旧 fallback "shengzhenyuan" 已被 resolve_entities 拦截无害化，但魔法字符串
@@ -141,8 +143,12 @@ def assemble(
     now = datetime.now(resolve_business_tz(config))
     # `or` 兜底：rfq 里键存在但值为 null 时，.get 的默认值不生效
     # （LLM 返回 "price_unit": null 曾让 PI 的 .upper() 直接崩溃）
-    currency = rfq.get("currency") or fmt_defaults.get("currency", "CNY")
-    price_unit = rfq.get("price_unit") or fmt_defaults.get("price_unit", "CNY/MPCS")
+    if any(item.get("unit_price") is not None for item in (rfq.get("items") or [])):
+        currency = rfq.get("currency")
+        price_unit = rfq.get("price_unit")
+    else:
+        currency = rfq.get("currency") or fmt_defaults.get("currency", "CNY")
+        price_unit = rfq.get("price_unit") or fmt_defaults.get("price_unit", f"{currency}/MPCS")
     defaults = config.get("defaults", {})
 
     order = OrderInfo(

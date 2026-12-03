@@ -9,6 +9,8 @@ writers/ci_writer.py — CI 商业发票生成器
   - 增加: 唛头列、装运地/目的地、信用证号、合约号
   - 增加: 页脚大写金额(SAY)、净重/毛重
 """
+from decimal import ROUND_HALF_UP, Decimal
+
 from openpyxl import Workbook
 from openpyxl.styles import Font, Alignment
 from openpyxl.utils import get_column_letter
@@ -18,7 +20,7 @@ from .base_writer import (
     BaseWriter, sc as _sc, mc as _mc, brd as _brd,
     wrapped_row_height as _wrapped_height, set_print_layout as _set_print_layout,
 )
-from ..models.amounts import amount_formula, compute_amount, PricingMode
+from ..models.amounts import amount_formula, check_terms_currency, document_basis, invoice_quantity_unit, item_amount
 from ..models.order_model import effective_weight_kg
 
 CALIBRI = "Calibri"
@@ -96,13 +98,13 @@ def amount_to_words(amount: float, currency: str = "USD") -> str:
     """Render a monetary amount as an English words string.
 
     整数分运算杜绝浮点/边界失真（T2）：
-      - total_cents = round(|amount| * 100) 后用 divmod 拆整数位与分位，
+      - total_cents = Decimal half-up(|amount| * 100) 后用 divmod 拆整数位与分位，
         cents 恒在 0..99（0.995 会正确进位到整数位，不再出现 "ONE HUNDRED CENTS"）。
       - 负数统一前缀 MINUS（放在币种之后，如 "USD MINUS FIVE ..."），
         分位由绝对值取得，不会丢失（-5.5 → 5 元 50 分）。
     """
     negative = amount < 0
-    total_cents = int(round(abs(amount) * 100))
+    total_cents = int((abs(Decimal(str(amount))) * 100).to_integral_value(rounding=ROUND_HALF_UP))
     integer_part, cents = divmod(total_cents, 100)
 
     words = f"{currency} "
@@ -121,10 +123,10 @@ class CIWriter(BaseWriter):
     def write(self, output_path: str, *, verified_shipment=False, workbook_saver=None, **kwargs) -> dict:
         model = self.model
         items = model.items
-        # 与 quote/PI 一致地兜底:currency 缺失时此前会渲染 "None/ FOB PRICE"
-        # 和 "SAY: None ... ONLY."(assembler 的 .get 默认值不覆盖显式 null)
-        currency = model.order.currency or "CNY"
-        price_unit = model.order.price_unit or "CNY/MPCS"
+        basis = document_basis(model.order.price_unit, model.order.currency, items)
+        check_terms_currency(self.terms, basis)
+        currency = basis.currency
+        price_unit = basis.label
 
         wb = Workbook()
         ws = wb.active
@@ -254,18 +256,8 @@ class CIWriter(BaseWriter):
         R += 1
 
         # ── 单位行 ──
-        unit_label = "pcs" if model.order.format != "washers_mar" else "tons"
-        if verified_shipment:
-            unit_label = items[0].unit
-        # C3:吨计价数量含小数(12,345.6 tons),整数格式会显示成 12,346 与
-        # PI(两位小数)不一致、与金额公式输入脱节;件计价保持整数
-        qty_fmt = (
-            "#,##0.00"
-            if model.order.format == "washers_mar"
-            or PricingMode.from_price_unit(price_unit) is PricingMode.PER_TON
-            or (verified_shipment and unit_label != "pcs")
-            else "#,##0"
-        )
+        unit_label = invoice_quantity_unit(items)
+        qty_fmt = "#,##0" if unit_label == "pcs" else "#,##0.00####"
         order_reference = model.order.order_no if verified_shipment else model.order.pi_number
         order_line = f"Order No.:{order_reference}"
         _mc(ws, R, 3, R, 13, value=order_line,
@@ -291,7 +283,7 @@ class CIWriter(BaseWriter):
         # ── 数据区 ──
         DATA_START = R
         prev_group = None
-        total_amount = 0.0
+        total_amount = Decimal("0.00")
 
         for item in items:
             # 品类标题行
@@ -316,13 +308,13 @@ class CIWriter(BaseWriter):
                 border=_brd(left="thin"), num_fmt=qty_fmt)
 
             # O: weight
-            weight = item.weight_kg
+            weight = item.weight_kg if verified_shipment else effective_weight_kg(item)
             _sc(ws, R, 15, value=weight, font=_fnt(10), align=_aln("right"),
                 border=_brd(left="thin"), num_fmt='#,##0.00')
 
             # P: unit price
             _sc(ws, R, 16, value=item.unit_price, font=_fnt(10), align=_aln("right"),
-                border=_brd(left="thin", right="thin"), num_fmt='#,##0.00')
+                border=_brd(left="thin", right="thin"), num_fmt='#,##0.00########')
 
             # Q: amount formula — 统一金额规则见 models/amounts.py
             # 列：N=qty, O=weight, P=unit_price
@@ -330,7 +322,7 @@ class CIWriter(BaseWriter):
             col_N = get_column_letter(14)
             col_O = get_column_letter(15)
             formula = amount_formula(
-                price_unit,
+                basis,
                 qty_cell=f"{col_N}{R}",
                 weight_cell=f"{col_O}{R}",
                 price_cell=f"{col_P}{R}",
@@ -339,12 +331,7 @@ class CIWriter(BaseWriter):
                 font=_fnt(10), align=_aln("right"), num_fmt='#,##0.00')
 
             # 累计金额（与公式同源，杜绝显示值与大写金额不一致）
-            total_amount += compute_amount(
-                price_unit,
-                quantity=item.quantity,
-                weight_kg=item.weight_kg,
-                unit_price=item.unit_price,
-            )
+            total_amount += item_amount(basis, item, weight)
 
             ws.row_dimensions[R].height = _wrapped_height(
                 ws, item.description, 3, 13, font_size=10, min_pts=15)
@@ -427,7 +414,7 @@ class CIWriter(BaseWriter):
         return {
             "items": len(items),
             "ci_number": model.order.ci_number,
-            "total_amount": round(total_amount, 2),
+            "total_amount": float(total_amount),
             "total_net_weight": round(nw, 2),
             # T1: 暴露 CI 页脚的毛重（读 derived 真值或走兜底），供跨单校验比对
             "total_gross_weight": round(gw, 2),

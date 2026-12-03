@@ -18,6 +18,7 @@
 """
 import os
 import tempfile
+from pathlib import Path
 
 import pytest
 import yaml
@@ -299,7 +300,17 @@ def test_check_only_price_update_does_not_regenerate():
     with tempfile.TemporaryDirectory() as tmp:
         quote_path, model_path = _setup_priced_order(
             tmp, with_prices=True, clean_port=True)
-        run_price_update(quote_path, model_path, check_only=True)
+        from openpyxl import load_workbook
+        wb = load_workbook(quote_path)
+        sheet = wb.active
+        uid = next(cell for row in sheet for cell in row if cell.value == "__item_uuid__")
+        sheet.cell(uid.row + 1, 6, 579)
+        wb.save(quote_path)
+        wb.close()
+        before = Path(model_path).read_bytes()
+        result = run_price_update(quote_path, model_path, check_only=True)
+        assert result["updated"] > 0 and not result["errors"]
+        assert Path(model_path).read_bytes() == before
         files = _files(tmp)
         assert not any("_pi" in f for f in files), "--check-only 不应生成 PI"
         assert not any("_ci" in f for f in files), "--check-only 不应生成 CI"

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "trade-pipeline-skill"
-version = "1.6.4"
+version = "1.6.5"
 description = "Open-source AI skills and an engine for preparing trade documents from shared order data"
 readme = "README.md"
 license = {text = "MIT"}

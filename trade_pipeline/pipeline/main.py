@@ -8,7 +8,12 @@ pipeline/main.py — MVP 主编排脚本
   python -m trade_pipeline --input <询价单.xlsx> --order <订单号> --buyer <buyer_id>
 """
 import argparse
+import hashlib
 import json
+import os
+import shutil
+import tempfile
+from contextlib import ExitStack
 import sys
 from pathlib import Path
 from typing import Callable
@@ -17,6 +22,7 @@ import yaml
 
 from trade_pipeline.extractors.excel_extractor import extract
 from trade_pipeline.paths import config_path, demo_config_path, output_root
+from trade_pipeline.models.amounts import PricingError, invoice_quantity_unit
 from trade_pipeline.understanding.llm_parser import parse
 from trade_pipeline.understanding.canonicalizer import canonicalize
 from trade_pipeline.understanding.assembler import (
@@ -27,7 +33,7 @@ from trade_pipeline.writers.quote_writer import QuoteWriter
 from trade_pipeline.writers.pi_writer import PIWriter
 from trade_pipeline.writers.ci_writer import CIWriter
 from trade_pipeline.writers.pl_writer import PLWriter
-from trade_pipeline.pipeline.price_updater import update_prices
+from trade_pipeline.pipeline.price_updater import PriceUpdateError, update_prices
 from trade_pipeline.validation.manual_completion import (
     ReviewItem, apply_review, generate_review,
 )
@@ -77,8 +83,8 @@ def _run_precheck(model, output_dir: str, order_no: str) -> dict:
     return {"report": report, "precheck_md": md_path}
 
 
-def load_config() -> dict:
-    with open(config_path(), "r", encoding="utf-8") as f:
+def load_config(config_file=None) -> dict:
+    with open(config_file or config_path(), "r", encoding="utf-8") as f:
         config = yaml.safe_load(f)
 
     # 首启体验：模板 config.yaml 的 sellers/buyers 留空，示例实体放在
@@ -399,6 +405,48 @@ def run(
     precheck: bool = True,
     skip_warnings: bool = False,
     check_only: bool = False,
+    *,
+    config_file: str | None = None,
+) -> dict:
+    options = locals().copy()
+    if not check_only:
+        return _run(**options)
+    if not order_no or Path(order_no).name != order_no:
+        raise ValueError("订单编号不能包含路径")
+    target = Path(output_dir) if output_dir else output_root() / order_no
+    target.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target) as stage:
+        options["interactive"] = False
+        options["output_dir"] = stage
+        result = _run(**options)
+        reports = result.get("outputs", {})
+        result["outputs"] = {}
+        if "precheck_md" in reports:
+            path = Path(reports["precheck_md"])
+            target_path = target / path.name
+            if target_path.resolve() == Path(input_path).resolve():
+                raise ValueError("报告路径不能与原件相同")
+            os.replace(path, target_path)
+            result["outputs"]["precheck_md"] = str(target_path)
+        return result
+
+
+def _run(
+    input_path: str,
+    order_no: str,
+    buyer_id: str | None = None,
+    output_dir: str | None = None,
+    use_llm: bool = False,
+    review_path: str | None = None,
+    interactive: bool = False,
+    quote_only: bool = False,
+    packing_review_path: str | None = None,
+    save_packing_to_catalog: bool = True,
+    precheck: bool = True,
+    skip_warnings: bool = False,
+    check_only: bool = False,
+    *,
+    config_file: str | None = None,
 ) -> dict:
     """
     执行完整 MVP 链路。
@@ -410,14 +458,14 @@ def run(
         正常状态），因此本路径**不因 error 阻断**——只报告。真正的
         error 阻断在 run_price_update()（报价回写后准备出正式单据时）。
       - check_only=True：跑完检查即停，不写任何单据（报价单/PI/CI/PL），
-        但 rfq.json / model.json 等检查所需的中间产物仍会生成。
+        仅在临时目录生成解析中间文件，最后仅保留检查报告。
       - precheck=False：完全跳过检查（兼容旧流程）。
       - skip_warnings：本路径不阻断，故仅影响 check_only 的退出说明措辞。
 
     返回:
         {"success": bool, "outputs": {...}, "errors": [...]}
     """
-    config = load_config()
+    config = load_config(config_file) if config_file is not None else load_config()
     cache_cfg = config.get("cache", {})
     cache_enabled = cache_cfg.get("enabled", True)
 
@@ -475,7 +523,12 @@ def run(
             return results
 
     # Step 5: Quotation（始终生成——报价单刚组装时缺价是正常状态）
-    quote_path, _ = _write_quotation(model, config, output_dir, order_no, total_steps)
+    try:
+        quote_path, _ = _write_quotation(model, config, output_dir, order_no, total_steps)
+    except PricingError as exc:
+        results["errors"].append(str(exc))
+        print(f"  ✗ {exc}")
+        return results
     results["outputs"]["quotation_xlsx"] = quote_path
 
     # v1.1.0: 如果提供了 packing_review.json，加载并应用到 model
@@ -493,7 +546,7 @@ def run(
             apply_res = apply_to_model(
                 model, packing_review_obj, config=config,
                 save_new_to_catalog=save_packing_to_catalog,
-                config_path=config_path(),
+                config_path=config_file or config_path(),
             )
             print(f"  → 应用 packing review: {packing_review_path}")
             mb = apply_res.get("matched_by", {})
@@ -547,6 +600,18 @@ def run(
                   "或加 --no-precheck 跳过检查。")
 
     # Steps 6-8: PI + CI + PL（quote_only 或 error 阻断时跳过）
+    if not quote_only and not precheck:
+        from trade_pipeline.validation.rules import check_amounts
+        problems = check_amounts(model)
+        if problems:
+            results["errors"].extend(problem.message for problem in problems)
+            block_trade_docs = True
+    if not quote_only and not block_trade_docs and model.items:
+        try:
+            invoice_quantity_unit(model.items)
+        except PricingError as exc:
+            results["errors"].append(str(exc))
+            block_trade_docs = True
     if not quote_only and not block_trade_docs:
         trade_results = _write_trade_docs(
             model, config, output_dir, order_no, total_steps,
@@ -554,9 +619,10 @@ def run(
         )
         results["outputs"].update(trade_results["outputs"])
         results["warnings"].extend(trade_results["warnings"])
+        results["errors"].extend(trade_results["errors"])
 
     # Done
-    results["success"] = not block_trade_docs
+    results["success"] = not block_trade_docs and not results["errors"]
     print()
     print("=" * 60)
     if block_trade_docs:
@@ -591,11 +657,136 @@ def run_price_update(
     precheck: bool = True,
     skip_warnings: bool = False,
     check_only: bool = False,
+    *,
+    config_file: str | None = None,
+) -> dict:
+    """Validate and stage the whole order before replacing any current deliverable."""
+    from trade_pipeline.models.order_model import OrderModel
+
+    model_file = Path(model_path).absolute()
+    root = model_file.parent
+    protected = {Path(quotation_path).resolve()}
+    if packing_review_path:
+        protected.add(Path(packing_review_path).resolve())
+    try:
+        with ExitStack() as stack:
+            lock = stack.enter_context((root / ".price-update.lock").open("a+b"))
+            if os.name == "nt":
+                import msvcrt
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            stage = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=root)))
+            order = OrderModel.from_json(str(model_file)).order.order_no
+            if not order or Path(order).name != order or order in {".", ".."}:
+                raise ValueError("订单编号不能包含路径")
+            names = [f"{order}_{key}.xlsx" for key in ("pi", "pl", "ci")]
+            reports = [f"{order}_precheck.md"]
+            if not packing_review_path:
+                reports.append(f"{order}_packing_review.json")
+            paths = [model_file, *(root / name for name in names + reports)]
+            if len({p.resolve() for p in paths}) != len(paths) or any(
+                p.is_symlink() or p.resolve() in protected for p in paths
+            ):
+                raise ValueError("业务输入与输出文件路径冲突")
+            inputs = protected | {model_file, *[root / name for name in names]}
+            if config_file:
+                inputs.add(Path(config_file))
+            catalog = Path(config_file or config_path()).parent / "product_catalog.yaml"
+            if packing_review_path:
+                inputs.add(catalog)
+            revisions = {path: _file_revision(path) for path in inputs}
+            staged_model = stage / model_file.name
+            shutil.copy2(model_file, staged_model)
+            staged_catalog = stage / "catalog" / catalog.name
+            if packing_review_path:
+                staged_catalog.parent.mkdir()
+                if catalog.exists():
+                    shutil.copy2(catalog, staged_catalog)
+            result = _stage_price_update(
+                quotation_path, str(staged_model), packing_review_path, precheck, skip_warnings,
+                check_only, config_file=config_file, catalog_config=staged_catalog.with_name("config.yaml"),
+            )
+            for key, filename in list(result.get("outputs", {}).items()):
+                path = Path(filename)
+                if path.parent != stage or path.name not in reports:
+                    raise ValueError("检查报告路径与订单不符")
+                os.replace(path, root / path.name)
+                result["outputs"][key] = str(root / path.name)
+            if check_only or result["errors"]:
+                for key in ("pi_path", "pl_path", "ci_path"):
+                    result.pop(key, None)
+                return result
+            files = [(stage / name, root / name) for name in names]
+            files.append((staged_model, model_file))
+            if staged_catalog.exists() and (
+                not catalog.exists() or staged_catalog.read_bytes() != catalog.read_bytes()
+            ):
+                files.append((staged_catalog, catalog))
+            if any(_file_revision(path) != old for path, old in revisions.items()):
+                raise ValueError("运行期间输入或已有单据发生变化，请重新核对")
+            _commit_files(files)
+            for key in ("pi_path", "pl_path", "ci_path"):
+                result[key] = str(root / Path(result[key]).name)
+                print(f"  → 已保存 {result[key]}")
+            print(f"  → 已更新订单 {model_file}")
+            return result
+    except (OSError, ValueError, RuntimeError) as exc:
+        return {"updated": 0, "errors": [f"价格回写未完成：{exc}"], "warnings": []}
+
+
+def _file_revision(path):
+    if not path.exists():
+        return None
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").digest()
+
+
+def _commit_files(files):
+    """Prepare adjacent replacements and backups, then roll back a failed replacement."""
+    with ExitStack() as stack:
+        prepared = []
+        for source, target in files:
+            if target.is_symlink() or not source.is_file():
+                raise ValueError(f"无法安全提交 {target.name}")
+            local = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=target.parent)))
+            replacement = local / "replacement"
+            shutil.copy2(source, replacement)
+            backup = None
+            if target.exists():
+                backup = local / "original"
+                shutil.copy2(target, backup)
+            prepared.append((target, replacement, backup))
+        committed = []
+        try:
+            for target, replacement, backup in prepared:
+                os.replace(replacement, target)
+                committed.append((target, backup))
+        except BaseException:
+            for target, backup in reversed(committed):
+                if backup is None:
+                    target.unlink()
+                else:
+                    os.replace(backup, target)
+            raise
+
+
+def _stage_price_update(
+    quotation_path: str,
+    model_path: str,
+    packing_review_path: str | None = None,
+    precheck: bool = True,
+    skip_warnings: bool = False,
+    check_only: bool = False,
+    *,
+    catalog_config,
+    config_file: str | None = None,
 ) -> dict:
     """单独运行价格回写：读取价格 → 回写 OrderModel → 重新生成 PI/CI/PL。
 
-    v1.1.0 (C15 fix): 接受 packing_review_path 参数；PI/CI/PL 写入用 try/except
-    避免单步失败让前面生成的输出全丢。
+    在调用方创建的临时目录生成中间结果。只有整组校验和写表成功才可提交。
 
     生成前检查（precheck）——这是会阻断的路径：
       - 价格回写后 model 已带价，是"准备出正式 PI/CI"的真实时刻。
@@ -613,7 +804,11 @@ def run_price_update(
         print(f"           装箱信息: {packing_review_path}")
 
     model = OrderModel.from_json(model_path)
-    result = update_prices(model, quotation_path)
+    try:
+        result = update_prices(model, quotation_path)
+    except PriceUpdateError as exc:
+        print(f"  ✗ {exc}")
+        return {"updated": 0, "errors": [str(exc)], "warnings": []}
 
     print(f"  updated: {result['updated']}")
     if result["warnings"]:
@@ -627,10 +822,7 @@ def run_price_update(
         print(f"\n  ✗ 价格回写有 {len(result['errors'])} 个错误，停止。请修正后重试。")
         return result
 
-    model.to_json(model_path)
-    print(f"  → 模型已更新: {model_path}")
-
-    config = load_config()
+    config = load_config(config_file) if config_file is not None else load_config()
     # Codex review 二轮 P1#2：price-update 路径也走 seller 硬校验
     try:
         model = resolve_entities(model, config)
@@ -657,17 +849,17 @@ def run_price_update(
             )
             apply_res = apply_to_model(
                 model, packing_review_obj, config=config,
-                save_new_to_catalog=True, config_path=config_path(),
+                save_new_to_catalog=not check_only, config_path=catalog_config,
             )
             print(f"  → 应用 packing review: applied={apply_res['applied']}, "
                   f"still_pending={apply_res['still_pending']}")
-            model.to_json(model_path)
         except (ReviewMismatchError, ReviewSchemaError) as e:
             print(f"  ✗ packing review 校验失败: {e}")
             result["errors"].append(str(e))
             return result
         except Exception as e:
-            print(f"  ⚠ 加载 packing review 失败: {e}")
+            result["errors"].append(f"加载 packing review 失败: {e}")
+            return result
 
     # 生成前检查（阻断路径）：model 此时已带价且已补录装箱信息，是出正式单据前的检查时刻
     if precheck or check_only:
@@ -716,6 +908,13 @@ def run_price_update(
             )
             return result
 
+    if not precheck:
+        from trade_pipeline.validation.rules import check_amounts, check_quantities, check_unit_prices
+        for rule in (check_amounts, check_quantities, check_unit_prices):
+            result["errors"].extend(issue.message for issue in rule(model))
+        if result["errors"]:
+            return result
+
     # ── B-1：出单前预算装箱写回 derived（与 run() 路径同一逻辑，让 CI/PL 数字同源）──
     # 与 run() 保持同一道闸：只在重量齐全时预算；重量齐全却算崩 = 非预期 → fail-loud，
     # 记 error 并直接返回，不出可能带错数字的单据。两大路径必须都接 —— 少接一处，
@@ -741,12 +940,12 @@ def run_price_update(
     try:
         pi_writer = PIWriter(model, config)
         pi_info = pi_writer.write(pi_path)
-        print(f"  → PI 已重新生成: {pi_path}")
+        print("  PI 已暂存，等待整组校验")
         print(f"     PI No.: {pi_info['pi_number']} | 产品: {pi_info['items']} 条")
         result["pi_path"] = pi_path
     except Exception as e:
         print(f"  ⚠ PI 重新生成失败: {type(e).__name__}: {e}")
-        result.setdefault("warnings", []).append(f"PI: {e}")
+        result["errors"].append(f"PI: {e}")
 
     # PL 先于 CI：回写 model.derived.total_gross_weight，供 CI 读真值（T1）。
     pl_path = str(Path(output_dir) / f"{model.order.order_no}_pl.xlsx")
@@ -758,11 +957,11 @@ def run_price_update(
             pl_kwargs["packing_review"] = packing_review_obj
         pl_result = pl_writer.write(pl_path, **pl_kwargs)
         if pl_result.get("success"):
-            print(f"  → PL 已生成: {pl_result.get('pl_path', pl_path)}")
+            print("  PL 已暂存，等待整组校验")
             result["pl_path"] = pl_result.get("pl_path", pl_path)
         else:
             err = pl_result.get("error") or pl_result.get("stderr", "未知错误")
-            print(f"  ⚠ PL 生成失败: {err}")
+            result["errors"].append(f"PL: {err}")
     except Exception as e:
         from trade_pipeline.writers.pl_writer_lite import PackingInfoMissingError
         if isinstance(e, PackingInfoMissingError):
@@ -786,7 +985,7 @@ def run_price_update(
                     print(f"     ⚠ 生成装箱 review 失败: {gen_e}")
         else:
             print(f"  ⚠ PL 异常: {type(e).__name__}: {e}")
-        result.setdefault("warnings", []).append(f"PL: {e}")
+        result["errors"].append(f"PL: {e}")
 
     # CI 在 PL 之后：读 model.derived.total_gross_weight 真值（T1）。
     ci_path = str(Path(output_dir) / f"{model.order.order_no}_ci.xlsx")
@@ -794,7 +993,7 @@ def run_price_update(
     try:
         ci_writer = CIWriter(model, config)
         ci_info = ci_writer.write(ci_path)
-        print(f"  → CI 已重新生成: {ci_path}")
+        print("  CI 已暂存，等待整组校验")
         print(f"     CI No.: {ci_info['ci_number']} | 金额: {model.order.currency} {ci_info['total_amount']:,.2f}")
         result["ci_path"] = ci_path
         # 选项 A：毛重为估算值时明确提示（与 run() 路径同一文案口径）
@@ -808,18 +1007,20 @@ def run_price_update(
             print(f"     ⚠ {msg}")
     except Exception as e:
         print(f"  ⚠ CI 重新生成失败: {type(e).__name__}: {e}")
-        result.setdefault("warnings", []).append(f"CI: {e}")
+        result["errors"].append(f"CI: {e}")
 
     # 跨单校验：CI 毛重必须等于 PL 毛重（T1）；净重同理（B3）。
     gw_warn = check_ci_pl_gross_weight(ci_info, pl_result)
     if gw_warn:
-        result.setdefault("warnings", []).append(gw_warn)
+        result["errors"].append(gw_warn)
         print(f"  ⚠ {gw_warn}")
     nw_warn = check_ci_pl_net_weight(ci_info, pl_result)
     if nw_warn:
-        result.setdefault("warnings", []).append(nw_warn)
+        result["errors"].append(nw_warn)
         print(f"  ⚠ {nw_warn}")
 
+    if not result["errors"]:
+        model.to_json(model_path)
     return result
 
 
@@ -832,6 +1033,7 @@ def main():
     parser.add_argument("--order", help="订单号")
     parser.add_argument("--buyer", help="buyer_id (跳过匹配)", default=None)
     parser.add_argument("--output-dir", help="输出目录", default=None)
+    parser.add_argument("--config-file", help=argparse.SUPPRESS)
     parser.add_argument("--use-llm", action="store_true", help="使用 Claude API 解析")
     parser.add_argument("--confirm", help="review.json 路径", default=None)
     parser.add_argument("--interactive", action="store_true",
@@ -863,8 +1065,11 @@ def main():
             precheck=not args.no_precheck,
             skip_warnings=args.skip_warnings,
             check_only=args.check_only,
+            config_file=args.config_file,
         )
         if result.get("errors"):
+            for error in result["errors"]:
+                print(error, file=sys.stderr)
             sys.exit(1)
         return
 
@@ -886,6 +1091,7 @@ def main():
         precheck=not args.no_precheck,
         skip_warnings=args.skip_warnings,
         check_only=args.check_only,
+        config_file=args.config_file,
     )
 
     if not result["success"]:

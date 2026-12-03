@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from openpyxl import Workbook, load_workbook
 from openpyxl.comments import Comment
+from openpyxl.utils import get_column_letter
 
 from workbuddy.scripts import documents as doc
 from workbuddy.scripts.intake import inspect_workbook
@@ -25,7 +26,8 @@ class OrderCase:
         self.output = tmp_path / "output" / self.order
         book = Workbook()
         book.active.title = "Quote"
-        book.active.append(["Description", "Spec", "Material", "Finish", "Qty", "Unit", "Price"])
+        book.active.append(["Description", "Spec", "Material", "Finish", "Qty", "Unit",
+                            "Unit Price (CNY/MPCS)"])
         for index in range(1, 7):
             book.active.append([f"Demo part {index}", f"M{index + 2}", "Steel", "Zinc",
                                 1000 * index, "pcs", 10 * index])
@@ -48,6 +50,7 @@ class OrderCase:
             "evidence": {f"details.{key}": ["confirmed", "Synthetic order confirmation"]
                          for key in details},
         }
+        self.data["evidence"]["details.price_unit"] = ["source", "Quote!G1"]
         fields = ("description", "spec", "material", "finish", "quantity", "unit", "unit_price")
         for index in range(1, 7):
             cells = rows[str(index + 1)]
@@ -56,6 +59,22 @@ class OrderCase:
                 self.data["evidence"][f"items.{index}.{field}"] = [
                     "source", f"Quote!{column}{index + 1}",
                 ]
+
+        self.write_terms_source()
+        self.original = self.source.read_bytes()
+
+    def write_terms_source(self):
+        book = load_workbook(self.source)
+        if "Order terms" in book:
+            del book["Order terms"]
+        sheet = book.create_sheet("Order terms")
+        for key, value in self.data["details"].items():
+            if key in ("price_unit", "ci_number", "packing", "gross_kg"):
+                continue
+            sheet.append([key, value])
+            self.data["evidence"][f"details.{key}"] = ["source", f"'Order terms'!B{sheet.max_row}"]
+        book.save(self.source)
+        book.close()
 
     def actual(self, *, manual=False):
         path = self.root / "fictional_shipment.xlsx"
@@ -187,7 +206,7 @@ def test_delivery_groups_split_commits_without_relaxing_recovery(order):
     assert order.status() == previous
 
     order.data["details"]["price_unit"] = "CNY/MPCS"
-    order.data["evidence"]["details.price_unit"] = ["confirmed", "Synthetic selection"]
+    order.data["evidence"]["details.price_unit"] = ["source", "Quote!G1"]
     order.call("draft", ("pi",))
     stale = order.call("delivery", ("pi", "pl"), include_input=False,
                        delivery_files=(pl_path, pi_path))
@@ -210,7 +229,7 @@ def test_explicit_quote_basis_calculates_without_user_confirmation(
         key: value for key, value in order.data["evidence"].items() if key.startswith("details.")
     }
     order.data["details"]["price_unit"] = basis
-    order.data["evidence"]["details.price_unit"] = ["source", "Quote!E1，按原表核对"]
+    order.data["evidence"]["details.price_unit"] = ["source", "Quote!E1"]
     order.data["items"] = []
     expected = []
     for i in range(1, count + 1):
@@ -230,6 +249,7 @@ def test_explicit_quote_basis_calculates_without_user_confirmation(
             ]
     book.save(order.source)
     book.close()
+    order.write_terms_source()
     original = order.source.read_bytes()
     result = order.call("draft", ALL)["documents"]
     pi = order.sheet("pi")
@@ -240,7 +260,7 @@ def test_explicit_quote_basis_calculates_without_user_confirmation(
     assert result["ci"]["amount"] is None
     assert order.source.read_bytes() == original
     saved = order.call("snapshot", include_input=False)
-    assert saved["evidence"]["details.price_unit"] == ["source", "Quote!E1，按原表核对"]
+    assert saved["evidence"]["details.price_unit"] == ["source", "Quote!E1"]
 
 
 def test_b_six_rows_share_one_parse_and_dont_invent_actuals(order, monkeypatch):
@@ -309,13 +329,15 @@ def test_b_complete_order_issues_three_from_the_same_numbers(order, monkeypatch)
     assert order.files() == ["ci.xlsx", "pi.xlsx", "pl.xlsx"]
 
 
-def test_d_shared_edits_update_current_versions_and_invalidate_review(order):
+def test_d_shared_edits_update_current_versions_and_invalidate_review(order, monkeypatch):
+    monkeypatch.setattr(doc, "approve_on_desktop", lambda *_a, **_k: True)
     original = order.call("draft", ALL)["documents"]
     review = order.call("review", ALL, include_input=False)
     order.data["items"][0]["quantity"] = 20000
     order.data["evidence"]["items.1.quantity"] = ["confirmed", "Fictional revision"]
     with pytest.raises(doc.DocumentError, match="重新核对"):
         order.call("formal", ALL, review_token=review["review_token"])
+    order.call("confirm-actuals")
     updated = order.call("draft", ("pi",), sync=True)["documents"]
     assert len(updated) == 3
     assert updated["pi"]["amount"] == 1100
@@ -326,6 +348,7 @@ def test_d_shared_edits_update_current_versions_and_invalidate_review(order):
         assert any(row[0] == "Demo part 1" and row[4] == 20000 for row in order.sheet(kind))
     order.data["details"]["lead_time"] = "Four weeks"
     order.data["evidence"]["details.lead_time"] = ["confirmed", "PI delivery timetable"]
+    order.call("confirm-actuals")
     change = order.call("draft", ("pi",), sync=True)["documents"]
     assert set(change) == {"pi"}
     assert order.files() == ["ci.xlsx", "pi.xlsx", "pl.xlsx"]
@@ -564,3 +587,482 @@ def test_manual_verification_is_real_separate_and_survives_quote_only_revision(o
     assert second["documents"]["ci"]["items"][0]["shipped_quantity"] == 1000
     order.data["items"][0]["net_kg"] = 99
     assert "review_token" not in order.call("review", ("ci", "pl"))
+
+
+@pytest.mark.parametrize("basis,currency,qty,kg,price,total,words", [
+    ("CNY per 1,000 PCS", "CNY", 2500, 250, 364, 910, "NINE HUNDRED TEN"),
+    ("EUR/KG", "EUR", 2500, 250, .8, 200, "TWO HUNDRED"),
+    ("USD/MT", "USD", 2500, 250, 800, 200, "TWO HUNDRED"),
+    ("USD/PC", "USD", 2500, 250, .004002, 10.01, "TEN AND ONE CENTS"),
+])
+def test_invoice_approval_to_workbook_amount(
+    order, monkeypatch, basis, currency, qty, kg, price, total, words,
+):
+    import re
+    from decimal import ROUND_HALF_UP, Decimal
+    order.data["details"].update(currency=currency, price_unit=basis)
+    order.write_terms_source()
+    order.data["evidence"]["details.price_unit"] = ["confirmed", "Synthetic price basis"]
+    order.data["items"] = [dict(description="Demo fastener", quantity=qty, unit="pcs",
+                               unit_price=price, quoted_weight_kg=kg)]
+    order.data["evidence"] = {
+        key: value for key, value in order.data["evidence"].items() if key.startswith("details.")
+    }
+    for key in order.data["items"][0]:
+        order.data["evidence"][f"items.1.{key}"] = ["confirmed", "Synthetic quotation"]
+    order.actual(manual=True)
+    order.data["items"][0]["net_kg"] = kg
+    order.data["details"]["gross_kg"] = kg + 17
+    monkeypatch.setattr(doc, "approve_on_desktop", lambda *_args, **_kwargs: True)
+    order.call("confirm-actuals")
+    review = order.call("review", ("pi", "ci"))
+    assert [review["documents"][kind]["amount"] for kind in ("pi", "ci")] == [total] * 2
+    outcome = order.call("formal", ("pi", "ci"), review_token=review["review_token"])
+    for kind, amount_col in (("pi", 15), ("ci", 17)):
+        record = outcome["documents"][kind]["file"]
+        assert record["status"] == "formal"
+        source = Path(record["path"])
+        with_formula = load_workbook(source)
+        sheet = with_formula.active
+        letter = get_column_letter(amount_col)
+        total_row = next(cell.row for cell in sheet["A" if kind == "pi" else "C"]
+                         if cell.value == "TOTAL:")
+        sum_formula = re.fullmatch(r"=SUM\(([A-Z]+)(\d+):([A-Z]+)(\d+)\)",
+                                   sheet.cell(total_row, amount_col).value)
+        assert sum_formula and sum_formula[1] == letter and sum_formula[3] == letter
+        amounts = []
+        for row_number in range(int(sum_formula[2]), int(sum_formula[4]) + 1):
+            formula = sheet.cell(row_number, amount_col).value
+            if formula is None:
+                continue
+            match = re.fullmatch(r"=ROUND\(([A-Z]+\d+)(?:/(\d+))?\*([A-Z]+\d+),2\)", formula)
+            assert match, formula
+            amount = Decimal(str(sheet[match[1]].value)) / int(match[2] or 1)
+            amount *= Decimal(str(sheet[match[3]].value))
+            amounts.append(amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+        assert len(amounts) == 1 and float(sum(amounts)) == pytest.approx(total)
+        assert sheet.cell(total_row, amount_col - 1).value == currency
+        if kind == "ci":
+            assert f"SAY: {currency} {words} ONLY." in [cell.value for cell in sheet["A"]]
+        with_formula.close()
+
+
+@pytest.mark.parametrize("basis,currency,needle", [
+    ("EUR/KG", "EUR", "缺少计价净重 (kg)"),
+    ("USD/MT", "USD", "缺少计价净重 (kg)"),
+    ("EUR/KG", "USD", "不一致"),
+    ("USD/BOX", "USD", "无法识别"),
+])
+def test_unresolved_pricing_never_gets_formal_approval(order, basis, currency, needle):
+    order.data["details"].update(currency=currency, price_unit=basis)
+    order.write_terms_source()
+    book = load_workbook(order.source)
+    book.active["G1"] = f"Unit Price ({basis})"
+    book.save(order.source)
+    book.close()
+    review = order.call("review", ("pi",))
+    assert not review["documents"]["pi"]["can_issue"]
+    assert needle in " ".join(review["documents"]["pi"]["missing"])
+    assert "review_token" not in review
+
+
+def test_pricing_upgrade_does_not_deliver_or_reuse_old_workbook(order, monkeypatch):
+    monkeypatch.setattr(doc, "approve_on_desktop", lambda _: True)
+    revision = doc.PRICING_REVISION
+    monkeypatch.setattr(doc, "PRICING_REVISION", "OLD")
+    review = order.call("review", ("pi",))
+    old = order.call("formal", ("pi",), review_token=review["review_token"])
+    old_file = old["documents"]["pi"]["file"]
+    old_bytes = Path(old_file["path"]).read_bytes()
+    monkeypatch.setattr(doc, "PRICING_REVISION", revision)
+    assert order.status()["blocked_documents"] == ["pi"]
+    assert Path(old_file["path"]).read_bytes() == old_bytes
+    with pytest.raises(doc.DocumentError, match="重新核对"):
+        order.call("formal", ("pi",), review_token=review["review_token"])
+    review = order.call("review", ("pi",))
+    new = order.call("formal", ("pi",), review_token=review["review_token"])
+    assert new["documents"]["pi"]["file"]["version"] == old_file["version"] + 1
+
+
+@pytest.mark.parametrize("header,expected", [
+    ("Gross Weight (kg)", None),
+    ("Net Weight (lb)", None),
+    ("Net Weight", None),
+    ("Net Weight (kg)", 200),
+])
+def test_pi_weight_must_match_the_quoted_product_and_header(order, header, expected):
+    order.data["details"].update(currency="EUR", price_unit="EUR/KG")
+    order.write_terms_source()
+    item = order.data["items"][0]
+    item.update(unit_price=.8, quoted_weight_kg=250)
+    order.data["items"] = [item]
+    order.data["evidence"] = {
+        key: entry for key, entry in order.data["evidence"].items()
+        if key.startswith(("details.", "items.1."))
+    }
+    order.data["evidence"]["items.1.quoted_weight_kg"] = ["source", "Quote!H2"]
+    book = load_workbook(order.source)
+    book.active["G1"] = "Unit Price (EUR/KG)"
+    book.active["G2"] = .8
+    book.active["H1"] = header
+    book.active["H2"] = 250
+    book.save(order.source)
+    book.close()
+    review = order.call("review", ("pi",))
+    assert review["documents"]["pi"]["amount"] == expected
+    assert review["documents"]["pi"]["can_issue"] == (expected is not None)
+    assert ("review_token" in review) == (expected is not None)
+
+
+def test_currency_conflict_blocks_pi_and_ci_but_leaves_pl_ready(order):
+    order.actual()
+    order.data["details"]["payment"] = "Payment in USD"
+    order.write_terms_source()
+    review = order.call("review", ALL)
+    assert all(not review["documents"][kind]["can_issue"] for kind in ("pi", "ci"))
+    assert all("币种 USD 与计价币种 CNY 不一致" in " ".join(review["documents"][kind]["missing"])
+               for kind in ("pi", "ci"))
+    assert review["documents"]["pl"]["can_issue"]
+
+
+@pytest.mark.parametrize("header,reference", [
+    ("Unit Price (EUR/KG)", "Quotation!H18"),
+    ("Unit Price (EUR/PC)", "Quotation!H19"),
+    ("Unit Price", "Quotation!H18"),
+    ("Unit Price (EUR/KG) (EUR/PC)", "Quotation!H18"),
+    ("Historical Price (EUR/PC)", "Quotation!H18"),
+])
+def test_price_basis_source_must_prove_the_claim(order, header, reference):
+    book = load_workbook(order.source)
+    book.active.title = "Quotation"
+    book.active["H18"] = header
+    book.save(order.source)
+    book.close()
+    order.data["details"].update(currency="EUR", price_unit="EUR/PCS")
+    order.write_terms_source()
+    order.data["evidence"]["details.price_unit"] = ["source", reference]
+    order.actual()
+    review = order.call("review", ("pi", "ci"))
+    assert "details.price_unit" in review["unverified_actuals"]
+    assert "review_token" not in review
+    assert all(not invoice["can_issue"] and invoice["amount"] is None
+               for invoice in review["documents"].values())
+
+
+@pytest.mark.parametrize("header,basis,total", [
+    ("Unit Price (CNY per 1,000 PCS)", "CNY/MPCS", 10),
+    ("USD/公吨", "USD/TON", 2.5),
+    ("Unit Price EUR/KG", "EUR/KGS", 2500),
+    ("Unit Price（USD/MT）", "USD/TON", 2.5),
+])
+def test_source_price_basis_aliases_are_equal(order, header, basis, total):
+    book = load_workbook(order.source)
+    book.active["G1"] = header
+    book.active["H1"] = "Net Weight (kg)"
+    book.active["H2"] = 250
+    book.save(order.source)
+    book.close()
+    order.data["details"].update(currency=basis[:3], price_unit=basis)
+    order.write_terms_source()
+    order.data["items"] = order.data["items"][:1]
+    order.data["evidence"] = {
+        key: value for key, value in order.data["evidence"].items()
+        if key.startswith(("details.", "items.1."))
+    }
+    order.data["items"][0]["quoted_weight_kg"] = 250
+    order.data["evidence"]["items.1.quoted_weight_kg"] = ["source", "Quote!H2"]
+    review = order.call("review", ("pi",))
+    assert review["documents"]["pi"]["can_issue"]
+    assert review["documents"]["pi"]["amount"] == total
+    assert not review["unverified_actuals"]
+    assert "review_token" in review
+
+
+def test_explicit_price_change_requires_its_own_confirmation_and_new_review(order, monkeypatch):
+    order.data["details"].update(currency="EUR", price_unit="EUR/KG")
+    order.write_terms_source()
+    book = load_workbook(order.source)
+    book.active["G1"] = "Unit Price (EUR/KG)"
+    book.active["H1"] = "Net Weight (kg)"
+    for index, item in enumerate(order.data["items"], 2):
+        book.active[f"H{index}"] = item["quoted_weight_kg"] = 250
+        order.data["evidence"][f"items.{index - 1}.quoted_weight_kg"] = ["source", f"Quote!H{index}"]
+    book.save(order.source)
+    book.close()
+    old = order.call("review", ("pi",))["review_token"]
+    order.data["details"]["price_unit"] = "EUR/PC"
+    order.data["evidence"]["details.price_unit"] = ["confirmed", "User requested EUR per piece"]
+    pending = order.call("review", ("pi",))
+    assert pending["manual_verification_pending"]
+    assert "details.price_unit" in pending["unverified_actuals"]
+    assert "review_token" not in pending and not pending["documents"]["pi"]["can_issue"]
+    seen = []
+
+    def confirm(message, *, verifying_actuals=False):
+        seen.append((verifying_actuals, message))
+        return True
+
+    monkeypatch.setattr(doc, "approve_on_desktop", confirm)
+    assert order.call("confirm-actuals")["status"] == "actuals_verified"
+    assert seen[0][0] and "计价单位：EUR/PC" in seen[0][1]
+    updated = order.call("review", ("pi",))
+    assert updated["documents"]["pi"]["can_issue"]
+    assert updated["documents"]["pi"]["amount"] == 910000
+    assert updated["review_token"] != old
+    with pytest.raises(doc.DocumentError, match="重新核对"):
+        order.call("formal", ("pi",), review_token=old)
+    assert len(seen) == 1
+    issued = order.call("formal", ("pi",), review_token=updated["review_token"])
+    assert issued["documents"]["pi"]["file"]["status"] == "formal"
+    assert len(seen) == 2 and not seen[1][0]
+
+
+@pytest.mark.parametrize("field,value,changed_amount", [
+    ("unit_price", .82, 2050),
+    ("description", "Other fictional part", 1800),
+    ("spec", "M12", 1800),
+    ("price_unit", "EUR/MPCS", 1.8),
+])
+def test_manual_pricing_attestation_binds_displayed_terms(order, monkeypatch, field, value, changed_amount):
+    order.data["details"].update(currency="EUR", price_unit="EUR/PCS")
+    order.write_terms_source()
+    order.data["items"] = order.data["items"][:1]
+    order.data["items"][0].update(quantity=2500, unit_price=.72)
+    order.data["evidence"] = {
+        key: entry for key, entry in order.data["evidence"].items()
+        if key.startswith(("details.", "items.1."))
+    }
+    order.data["evidence"]["details.price_unit"] = ["confirmed", "Synthetic repricing"]
+    for key in order.data["items"][0]:
+        order.data["evidence"][f"items.1.{key}"] = ["confirmed", "Fictional user amendment"]
+    # An RC3 record contained the basis and product context but omitted the price.
+    legacy_facts = doc.manual_facts(order.data)
+    del legacy_facts["fields"]["items.1.unit_price"]
+    doc.OrderStore(order.root, order.order).confirm_manual(doc.digest(doc.json_bytes(legacy_facts)))
+    assert "review_token" not in order.call("review", ("pi",))
+
+    prompts = []
+
+    def confirm(message, *, verifying_actuals=False):
+        assert verifying_actuals
+        prompts.append(message)
+        return True
+
+    monkeypatch.setattr(doc, "approve_on_desktop", confirm)
+    order.call("confirm-actuals")
+    assert all(e in prompts[0] for e in ("Demo part 1", "M3", "Steel", "Zinc", "EUR/PCS", "报价单价：0.72"))
+    original = order.call("review", ("pi",))
+    assert original["documents"]["pi"]["amount"] == 1800
+    target = order.data["details"] if field == "price_unit" else order.data["items"][0]
+    target[field] = value
+    pending = order.call("review", ("pi",))
+    assert pending["manual_verification_pending"]
+    assert not pending["documents"]["pi"]["can_issue"] and "review_token" not in pending
+    order.call("confirm-actuals")
+    assert len(prompts) == 2 and str(value) in prompts[1]
+    revised = order.call("review", ("pi",))
+    assert revised["documents"]["pi"]["amount"] == changed_amount
+    assert revised["review_token"] != original["review_token"]
+    with pytest.raises(doc.DocumentError, match="重新核对"):
+        order.call("formal", ("pi",), review_token=original["review_token"])
+
+
+def test_manual_price_change_without_changing_source_basis_is_gated(order, monkeypatch):
+    order.data["items"][0]["unit_price"] = .72
+    order.data["evidence"]["items.1.unit_price"] = ["confirmed", "User amended the quoted price"]
+    review = order.call("review", ("pi",))
+    assert "items.1.unit_price" in review["unverified_actuals"]
+    assert "review_token" not in review
+    prompts = []
+    monkeypatch.setattr(doc, "approve_on_desktop", lambda message, **_: prompts.append(message) or True)
+    order.call("confirm-actuals")
+    assert all(e in prompts[0] for e in ("Demo part 1", "计价单位：CNY/MPCS", "报价单价：0.72"))
+    assert "review_token" in order.call("review", ("pi",))
+    order.data["items"][0]["unit_price"] = .82
+    assert "review_token" not in order.call("review", ("pi",))
+
+
+@pytest.mark.parametrize("unit,quantity,kg,payment,delivery,issue", [
+    ("kgs", 250, 200, "Payment in EUR", "FOB Qingdao", False),
+    ("mt", .25, 250, "Payment in EUR", "CIF Rotterdam", True),
+    ("公吨", .25, 200, "Payment in EUR", "FOB Qingdao", False),
+    ("pcs", 2500, 250, "30% T/T advance, 70% before shipment", "FOB Qingdao", True),
+    ("公斤", 250, 250.0, "L/C 30 days", "FOB Qingdao", True),
+    ("kg", 250, 250, "30% T/T in USD", "FOB Qingdao", False),
+    ("kg", 250, 250, "L/C in USD", "FOB Qingdao", False),
+    ("kg", 250, 250, "Payment before shipment", "FOB Qingdao (USD)", False),
+    ("kg", 250, 250, "美元结算", "FOB Qingdao", False),
+])
+def test_weight_and_terms_control_pi_ci_review(order, unit, quantity, kg, payment, delivery, issue):
+    order.data["details"].update(currency="EUR", price_unit="EUR/KG", payment=payment,
+                                 delivery=delivery)
+    order.write_terms_source()
+    row = order.data["items"][0]
+    row.update(unit=unit, quantity=quantity, quoted_weight_kg=kg, unit_price=.8)
+    order.data["items"] = [row]
+    order.data["evidence"] = {k: v for k, v in order.data["evidence"].items()
+                              if k.startswith(("details.", "items.1."))}
+    order.data["evidence"]["items.1.quoted_weight_kg"] = ["source", "Quote!H2"]
+    quote = load_workbook(order.source)
+    for cell, value in {"G1": "Unit Price (EUR/KG)", "H1": "Net Weight (kg)", "E2": quantity,
+                        "F2": unit, "G2": .8, "H2": kg}.items():
+        quote.active[cell] = value
+    quote.save(order.source)
+    quote.close()
+    order.actual()
+    row["net_kg"] = kg
+    order.data["details"]["gross_kg"] = kg + 10
+    shipment = load_workbook(order.sources[1])
+    shipment.active["B2"] = kg + 10
+    shipment.active["D5"] = kg
+    shipment.save(order.sources[1])
+    shipment.close()
+    review = order.call("review", ("pi", "ci"))
+    assert not review["unverified_actuals"]
+    assert ("review_token" in review) == issue
+    for result in review["documents"].values():
+        assert result["can_issue"] == issue
+        assert result["amount"] == (200 if issue else None)
+        if not issue:
+            assert "不一致" in " ".join(result["missing"])
+
+
+def test_pl_preserves_verified_line_gross_weights(order, tmp_path):
+    order.actual()
+    shipment = order.sources[-1]
+    book = load_workbook(shipment)
+    sheet = book.active
+    sheet["F4"] = "Gross Weight (kg)"
+    for i, gross in enumerate([5, 10, 14, 18, 23, 27.5], 1):
+        sheet.cell(i + 4, 6, gross)
+        order.data["items"][i - 1]["line_gross_kg"] = gross
+        order.data["evidence"][f"items.{i}.line_gross_kg"] = ["source", f"Shipment!F{i + 4}"]
+    book.save(shipment)
+    book.close()
+    review = order.call("review", ("pl",))
+    assert review["documents"]["pl"]["can_issue"]
+    out = tmp_path / "rendered-pl.xlsx"
+    doc.write_formal(out, order.data, order.order, "pl", 1)
+    book = load_workbook(out)
+    rows = list(book.active.values)
+    book.close()
+    assert [r[6] for r in rows if isinstance(r[0], int)] == [5, 10, 14, 18, 23, 27.5]
+    assert next(r[6] for r in rows if "TOTAL:" in r) == 97.5
+
+    # Skipping a populated source cell or referring to the next SKU must block issuance.
+    evidence = order.data["evidence"]
+    for ref in ("Shipment!F6", None):
+        if ref:
+            evidence["items.1.line_gross_kg"] = ["source", ref]
+        else:
+            del evidence["items.1.line_gross_kg"], order.data["items"][0]["line_gross_kg"]
+        blocked = order.call("review", ("pl",))
+        assert "items.1.line_gross_kg" in blocked["unverified_actuals"]
+        assert "review_token" not in blocked
+
+
+@pytest.mark.parametrize("pallets,expected", [
+    (None, []), (0, []), (1, ["PACKED IN 1 PALLET ONLY."]), (2, ["PACKED IN 2 PALLETS ONLY."]),
+])
+def test_formal_pl_pallet_statement(order, tmp_path, pallets, expected):
+    order.actual()
+    if pallets is not None:
+        source = order.sources[-1]
+        book = load_workbook(source)
+        sheet = book.active
+        sheet.append(["pallets", pallets])
+        reference = f"Shipment!B{sheet.max_row}"
+        book.save(source)
+        book.close()
+        order.data["details"]["pallets"] = pallets
+        order.data["evidence"]["details.pallets"] = ["source", reference]
+    assert order.call("review", ("pl",))["documents"]["pl"]["can_issue"]
+    out = tmp_path / "packing-list.xlsx"
+    doc.write_formal(out, order.data, order.order, "pl", 1)
+    wb = load_workbook(out, read_only=True)
+    try:
+        footer = [r[0] for r in wb.active.values if isinstance(r[0], str)]
+        assert [text for text in footer if text.startswith("PACKED IN ")] == expected
+        assert "PACKING: Verified cartons" in footer
+    finally:
+        wb.close()
+
+
+def two_line_packing(order, gross_weights, total):
+    """Supply the verified M8/M12 packing record, with independently optional gross weights."""
+    order.data["items"] = order.data["items"][:2]
+    order.data["evidence"] = {k: v for k, v in order.data["evidence"].items()
+                              if k.startswith(("details.", "items.1.", "items.2."))}
+    quote = load_workbook(order.source)
+    for i, (row, sku) in enumerate(zip(order.data["items"], ("M8", "M12"), strict=True), 2):
+        row["description"] = f"TEST-{sku}"
+        row["spec"] = sku
+        quote.active[f"A{i}"] = row["description"]
+        quote.active[f"B{i}"] = sku
+    quote.save(order.source)
+    quote.close()
+    order.actual()
+    shipment = order.sources[-1]
+    book = load_workbook(shipment)
+    sheet = book.active
+    sheet["F4"] = "Gross Weight (kg)"
+    sheet["B2"] = order.data["details"]["gross_kg"] = total
+    for i, (row, qty, net, cartons, gross) in enumerate(zip(
+        order.data["items"], (1200, 800), (24, 32), (3, 2), gross_weights, strict=True
+    ), 1):
+        row.update(shipped_quantity=qty, net_kg=net, cartons=cartons)
+        sheet[f"B{i+4}"], sheet[f"D{i+4}"], sheet[f"E{i+4}"] = qty, net, cartons
+        if gross is not None:
+            sheet[f"F{i+4}"] = row["line_gross_kg"] = gross
+            order.data["evidence"][f"items.{i}.line_gross_kg"] = ["source", f"Shipment!F{i+4}"]
+    book.save(shipment)
+    book.close()
+
+
+def test_mixed_packing_lower_bound_rejects_before_confirmation(order, monkeypatch):
+    two_line_packing(order, (50, None), 82)
+    order.call("draft", ("pl",))
+    monkeypatch.setattr(doc, "approve_on_desktop", lambda _: True)  # seed a prior formal test file
+    token = order.call("review", ("pl",))["review_token"]
+    order.call("formal", ("pl",), review_token=token)
+    previous_review = order.call("review", ("pl",))["review_token"]
+    order_dir = order.root / ".workbuddy-orders" / order.order
+
+    def committed_bytes():
+        return {p.relative_to(order_dir): p.read_bytes() for p in order_dir.rglob("*") if p.is_file()}
+
+    before = committed_bytes()
+    assert any(p.suffix == ".xlsx" for p in before)
+    shipment = order.sources[-1]
+    book = load_workbook(shipment)
+    book.active["B2"] = order.data["details"]["gross_kg"] = 62
+    book.save(shipment)
+    book.close()
+    monkeypatch.setattr(doc, "approve_on_desktop", lambda *_: pytest.fail("unexpected confirmation"))
+    for action in ("check", "review"):
+        result = order.call(action, ("pl",))
+        assert not result["unverified_actuals"]
+        assert not result["documents"]["pl"]["can_issue"]
+        assert "review_token" not in result
+        assert any("82" in msg for msg in result["documents"]["pl"]["missing"])
+    with pytest.raises(doc.DocumentError, match="没有可正式出单"):
+        order.call("formal", ("pl",), review_token=previous_review)
+    assert committed_bytes() == before
+
+
+@pytest.mark.parametrize("weights,total", [
+    ((27.6, 34.4), 62), ((50, None), 82), ((50, None), 84), ((None, None), 62),
+])
+def test_formal_packing_lower_bound_does_not_fill_blank_weights(order, monkeypatch, weights, total):
+    two_line_packing(order, weights, total)
+    review = order.call("review", ("pl",))
+    assert review["documents"]["pl"]["can_issue"]
+    monkeypatch.setattr(doc, "approve_on_desktop", lambda _: True)  # test-only desktop decision
+    issued = order.call("formal", ("pl",), review_token=review["review_token"])
+    assert issued["documents"]["pl"]["file"]["status"] == "formal"
+    assert order.files() == ["pl.xlsx"]
+    rows = order.sheet("pl")
+    assert [row[2:7] for row in rows if isinstance(row[0], int)] == [
+        (3, 8, 1200, 24, weights[0]), (2, 16, 800, 32, weights[1]),
+    ]
+    assert next(row[2:7] for row in rows if row[1] == "TOTAL:") == (5, None, 2000, 56, total)

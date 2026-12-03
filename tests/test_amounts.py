@@ -14,8 +14,11 @@ import pytest
 
 from trade_pipeline.models.amounts import (
     PricingMode,
+    PricingError,
     compute_amount,
     amount_formula,
+    check_terms_currency,
+    parse_price_unit,
 )
 from trade_pipeline.writers.ci_writer import CIWriter, amount_to_words
 
@@ -32,8 +35,9 @@ from tests.conftest import make_resolved_model, SAMPLE_CONFIG
     ("CNY/TON", PricingMode.PER_TON),
     ("USD/PC", PricingMode.FLAT),
     ("USD/PCS", PricingMode.FLAT),
-    ("", PricingMode.FLAT),
-    (None, PricingMode.FLAT),
+    ("CNY per 1,000 PCS", PricingMode.PER_MILLE),
+    ("EUR/KGS", PricingMode.PER_KG),
+    ("USD/MT", PricingMode.PER_TON),
 ])
 def test_pricing_mode_parsing(price_unit, expected):
     assert PricingMode.from_price_unit(price_unit) is expected
@@ -71,9 +75,16 @@ def test_compute_amount_none_price_returns_zero():
     assert compute_amount("CNY/MPCS", quantity=50000, weight_kg=290.0, unit_price=None) == 0.0
 
 
-def test_compute_amount_per_ton_missing_weight_returns_zero_contribution():
-    """per-ton 缺重量时按 0 重量算（贡献 0）。"""
-    assert compute_amount("USD/TON", quantity=50000, weight_kg=None, unit_price=1200.0) == 0.0
+@pytest.mark.parametrize("basis", ["USD/TON", "EUR/KG"])
+def test_weight_price_rejects_missing_weight(basis):
+    with pytest.raises(PricingError, match="计价重量"):
+        compute_amount(basis, quantity=50000, weight_kg=None, unit_price=1200.0)
+
+
+@pytest.mark.parametrize("basis", [None, "", "USD/PALLET", "USD/SHORT TON"])
+def test_unknown_basis_never_falls_back_to_piece(basis):
+    with pytest.raises(PricingError):
+        compute_amount(basis, quantity=50000, weight_kg=250, unit_price=1.0)
 
 
 # ── amount_formula 三规则 ─────────────────────────────────────────
@@ -81,17 +92,17 @@ def test_compute_amount_per_ton_missing_weight_returns_zero_contribution():
 
 def test_amount_formula_per_mille():
     f = amount_formula("CNY/MPCS", qty_cell="N5", weight_cell="O5", price_cell="P5")
-    assert f == "=N5/1000*P5"
+    assert f == "=ROUND(N5/1000*P5,2)"
 
 
 def test_amount_formula_per_ton():
     f = amount_formula("USD/TON", qty_cell="N5", weight_cell="O5", price_cell="P5")
-    assert f == "=O5/1000*P5"
+    assert f == "=ROUND(O5/1000*P5,2)"
 
 
 def test_amount_formula_flat():
     f = amount_formula("USD/PC", qty_cell="N5", weight_cell="O5", price_cell="P5")
-    assert f == "=N5*P5"
+    assert f == "=ROUND(N5*P5,2)"
 
 
 # ── 端到端：CI total_amount 按三规则正确 ───────────────────────────
@@ -105,6 +116,7 @@ def _make_priced_model(price_unit: str):
     """
     model = make_resolved_model(with_prices=True, with_weights=True)
     model.order.price_unit = price_unit
+    model.order.currency = price_unit.split("/")[0]
     return model
 
 
@@ -127,7 +139,7 @@ def test_ci_total_per_mille():
 
 def test_ci_total_per_ton():
     """CI 合计 USD/TON = Σ weight/1000 * price。"""
-    expected = 290.0 / 1000 * 28.50 + 280.0 / 1000 * 12.00
+    expected = 8.27 + 3.36  # 8.265 rounds half-up per displayed line
     assert _ci_total("USD/TON") == pytest.approx(round(expected, 2))
 
 
@@ -232,3 +244,64 @@ def test_amount_to_words_zero_and_subcent():
 def test_amount_to_words_exact_cents():
     """100.10：整数位 + 10 分，分位不被浮点吃掉。"""
     assert amount_to_words(100.10, "USD") == "USD ONE HUNDRED AND TEN CENTS ONLY"
+
+
+def test_terms_cannot_name_a_different_settlement_currency():
+    from trade_pipeline.models.amounts import check_terms_currency, parse_price_unit
+
+    basis = parse_price_unit("EUR/KG")
+    with pytest.raises(PricingError, match="CNY.*EUR"):
+        check_terms_currency({"delivery": "FOB Qingdao. Price quoted in CNY."}, basis)
+    check_terms_currency({"delivery": "CIF Rotterdam. Price quoted in EUR."}, basis)
+
+
+@pytest.mark.parametrize("clause", [
+    "Payment in USD",
+    "The amount is payable in USD",
+    "Settlement currency is usd",
+    "Quoted in EUR, invoiced in USD",
+    "付款币种：美元",
+    "Payment in EUR or USD",
+    "30% T/T in USD", "L/C in USD", "FOB Qingdao (USD)", "美元结算", "以USD结算",
+])
+def test_explicit_conflicting_currency_requires_review(clause):
+    with pytest.raises(PricingError, match=r"USD.*EUR.*不一致"):
+        check_terms_currency({"payment": clause}, parse_price_unit("EUR/KG"))
+
+
+@pytest.mark.parametrize("clause", ["Payment in EUR before shipment", "Payment in due course",
+                                    "FOB PORT, Incoterms 2020", "付款币种：欧元",
+                                    "30% T/T advance, 70% before shipment", "FOB Qingdao",
+                                    "CIF Rotterdam", "L/C 30 days", "Payment in EUR",
+                                    "Please try to ship early", "Reference XUSD123"])
+def test_consistent_or_unspecified_terms_currency(clause):
+    check_terms_currency({"payment": clause}, parse_price_unit("EUR/KG"))
+
+
+@pytest.mark.parametrize("unit,quantity,weight,valid", [
+    ("kgs", 250, 200, False), ("公斤", 250, "250.0", True),
+    ("千克", 250, 200, False), ("kg", "250.00", 250, True),
+    ("t", "0.25", 200, False), ("mt", "0.25", 250, True),
+    ("TON", "0.25", 250, True), ("tons", "0.25", 200, False),
+    ("吨", "0.25", 250, True), ("公吨", "0.25", 200, False),
+    ("pcs", 2500, 250, True),
+])
+def test_pricing_weight_agrees_with_quantity_when_comparable(unit, quantity, weight, valid):
+    from trade_pipeline.models.amounts import item_amount
+    from trade_pipeline.validation.rules import check_amounts
+
+    model = make_resolved_model(with_prices=True)
+    model.order.currency, model.order.price_unit = "EUR", "EUR/KG"
+    model.resolved.terms = {"payment": "Payment in EUR"}
+    item = model.items[0]
+    model.items = [item]
+    item.unit, item.quantity, item.weight_kg, item.unit_price = unit, quantity, weight, .8
+    basis = parse_price_unit(model.order.price_unit)
+    if valid:
+        assert item_amount(basis, item, weight) == 200
+        assert check_amounts(model) == []
+    else:
+        with pytest.raises(PricingError, match="计价净重.*不一致"):
+            item_amount(basis, item, weight)
+        error, = check_amounts(model)
+        assert error.rule_id == "R008" and "计价净重" in error.message

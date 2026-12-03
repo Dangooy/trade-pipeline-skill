@@ -45,6 +45,7 @@ class PackingLine:
     net_weight_kg: float
     cartons: int
     kg_per_carton: float
+    gross_weight_kg: float | None = None
 
 
 def _compute_packing(
@@ -335,7 +336,8 @@ class PLWriterLite(BaseWriter):
                 border=thin_bottom, num_fmt=qty_fmt)
             _sc(ws, R, 6, value=line.net_weight_kg, font=_fnt(10), align=_aln("right"),
                 border=thin_bottom, num_fmt="#,##0.00")
-            _sc(ws, R, 7, value="", font=_fnt(10), align=_aln("right"), border=thin_bottom)
+            _sc(ws, R, 7, value=line.gross_weight_kg, font=_fnt(10), align=_aln("right"),
+                border=thin_bottom, num_fmt="#,##0.00")
             ws.row_dimensions[R].height = _wrapped_height(
                 ws, line.description, 2, 2, font_size=10, min_pts=15)
             R += 1
@@ -357,10 +359,11 @@ class PLWriterLite(BaseWriter):
 
         # Footer
         R += 1
-        if summary["total_pallets"] is not None:
-            _sc(ws, R, 1, value=f"PACKED IN {summary['total_pallets']} PALLETS ONLY.",
-                font=_fnt(10))
-        R += 1
+        pallets = summary["total_pallets"]
+        if pallets is not None and pallets > 0:
+            unit = "PALLET" if pallets == 1 else "PALLETS"
+            _sc(ws, R, 1, value=f"PACKED IN {pallets:g} {unit} ONLY.", font=_fnt(10))
+            R += 1
         if summary["total_measurement_m3"] is not None:
             _sc(ws, R, 1, value=f"TOTAL MEASUREMENT: {summary['total_measurement_m3']:.2f} m³",
                 font=_fnt(10))

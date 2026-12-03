@@ -11,11 +11,11 @@ severity 取值约定：
   - info:    需要人提一句但机器不替人判断（信用证审单 / 证书需求确认）
 
 重量规则（R007）的分级与既有业务逻辑一致：
-  - USD/TON 等吨价订单缺重量 → error（金额公式依赖重量，见 models/amounts.py）
+  - USD/TON、EUR/KG 等按重量计价的订单缺重量 → error（金额公式依赖重量，见 models/amounts.py）
   - 其他计价缺重量 → warning（PI/CI 不受影响，PL 可走装箱 Gateway 补录）
 """
-from trade_pipeline.models.amounts import PricingMode, compute_amount
-from trade_pipeline.models.order_model import OrderItem, OrderModel
+from trade_pipeline.models.amounts import PricingError, check_terms_currency, document_basis, invoice_quantity_unit, item_amount
+from trade_pipeline.models.order_model import OrderItem, OrderModel, effective_weight_kg
 from trade_pipeline.config_service import validate_seller
 from trade_pipeline.validation.models import CheckResult, Severity
 
@@ -205,21 +205,24 @@ def check_quantities(model: OrderModel) -> list[CheckResult]:
 
 
 def check_weights(model: OrderModel) -> list[CheckResult]:
-    """R007 重量缺失：吨价订单缺重量金额算不出（error）；
+    """R007 重量缺失：按重量计价的订单缺重量金额算不出（error）；
     其他计价只影响 PL 装箱，可走 Gateway 补录（warning）。"""
-    missing = [it for it in model.items if it.weight_kg is None or it.weight_kg <= 0]
+    missing = [it for it in model.items if (effective_weight_kg(it) or 0) <= 0]
     if not missing:
         return []
 
-    mode = PricingMode.from_price_unit(model.order.price_unit)
-    if mode is PricingMode.PER_TON:
+    try:
+        basis = document_basis(model.order.price_unit, model.order.currency, model.items)
+    except PricingError:
+        return []  # Report the invalid pricing contract under R008.
+    if basis.mode.by_weight:
         return [CheckResult(
             rule_id="R007",
             severity=Severity.ERROR,
-            message=f"重量缺失：本订单按吨计价（{model.order.price_unit}），"
+            message=f"重量缺失：本订单按重量计价（{model.order.price_unit}），"
                     f"第 {_row_nos(missing)} 行（共 {len(missing)} 行）缺重量，金额无法计算。",
             field="items[].weight_kg",
-            suggestion="按吨计价的订单必须先补齐各行重量（kg），否则 PI / CI 金额为 0。",
+            suggestion="按重量计价的订单必须先补齐各行计价重量（kg）。",
         )]
     return [CheckResult(
         rule_id="R007",
@@ -234,19 +237,34 @@ def check_weights(model: OrderModel) -> list[CheckResult]:
 def check_amounts(model: OrderModel) -> list[CheckResult]:
     """R008 金额为 0 或异常：对已填单价的行按统一金额规则试算，
     结果不大于 0 说明输入组合有问题（单价为 0 / 负数、吨价缺重量等）。"""
-    priced = [it for it in model.items if it.unit_price is not None]
-    bad = [
-        it for it in priced
-        if compute_amount(model.order.price_unit, it.quantity, it.weight_kg, it.unit_price) <= 0
-    ]
-    if bad:
+    try:
+        basis = document_basis(model.order.price_unit, model.order.currency, model.items)
+        if model.items:
+            invoice_quantity_unit(model.items)
+        if model.resolved:
+            check_terms_currency(model.resolved.terms or {}, basis)
+    except PricingError as exc:
         return [CheckResult(
-            rule_id="R008",
-            severity=Severity.ERROR,
-            message=f"金额为 0 或异常：第 {_row_nos(bad)} 行（共 {len(bad)} 行）已填单价"
-                    f"但按 {model.order.price_unit} 规则试算金额不大于 0。",
+            rule_id="R008", severity=Severity.ERROR, message=str(exc), field="order.price_unit",
+        )]
+    bad = []
+    errors = []
+    for item in model.items:
+        if item.unit_price is None:
+            continue
+        try:
+            if item_amount(basis, item, effective_weight_kg(item)) <= 0:
+                bad.append(item)
+        except PricingError as exc:
+            errors.append(str(exc))
+    if bad:
+        errors.append(f"第 {_row_nos(bad)} 行试算金额不大于 0")
+    if errors:
+        return [CheckResult(
+            rule_id="R008", severity=Severity.ERROR,
+            message="金额为 0 或异常：" + "；".join(errors),
             field="items[].amount",
-            suggestion="检查这些行的单价是否为 0 或负数；按吨计价时同时检查重量是否缺失。",
+            suggestion="核对提示中的商品数量、计价净重和单价。",
         )]
     return []
 

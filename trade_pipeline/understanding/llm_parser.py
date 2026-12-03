@@ -8,14 +8,16 @@ understanding/llm_parser.py — 询价单解析器（规则 + Claude API）
 输出 RFQ Canonical dict。
 """
 import json
+import math
 import os
 import re
 
 from ..extractors.base import ExtractedDocument
+from ..models.amounts import PricingError, parse_price_unit, pricing_weight_header
 from .cache import UnderstandingCache
 
 # RFQ Canonical 版本号，变更时 L2 缓存自动失效
-PROMPT_VERSION = "v1.0"
+PROMPT_VERSION = "v1.1"
 SCHEMA_VERSION = "v1.0"
 MODEL_NAME = "claude-sonnet-4-20250514"
 
@@ -78,16 +80,19 @@ def _find_header_row(rows: list[list[str]]) -> int:
 def _map_header(header: str) -> str | None:
     """将中英文列头映射为标准 key"""
     h = header.strip().replace("\n", " ").lower()
+    if pricing_weight_header(header):
+        return "weight_kg"
+    if re.fullmatch(r"uom|qty unit|quantity unit|unit(?: of measure)?|pcs|计量单位|数量单位|单位", h):
+        return "uom"
+    if re.fullmatch(r"千件重(?:\s*[（(]kg[）)])?", h):
+        return "kg_mpcs"
     mapping = [
         (["序号", "no.", "no", "item"], "no"),
         (["产品编码", "barcode", "part code", "code"], "barcode"),
         (["产品描述", "commodity description", "description", "品名"], "description"),
         (["规格"], "spec"),
         (["数量", "total quantity", "qty"], "quantity"),
-        (["计量单位", "uom", "pcs", "unit"], "uom"),
         (["表面处理", "surface", "finish"], "finish"),
-        (["总重量", "weight", "net weight"], "weight_kg"),
-        (["kg/mpcs", "千件重"], "kg_mpcs"),
         (["quantity in box", "每箱数量", "箱入数"], "qty_box"),
         (["报价", "单价", "unit price", "price"], "price"),
     ]
@@ -120,22 +125,30 @@ def _is_data_row(row: list[str], no_idx: int | None) -> bool:
     return True
 
 
-def _detect_currency_from_headers(headers: list[str]) -> tuple[str, str]:
-    """从列头中检测货币和价格单位"""
-    text = " ".join(headers).upper()
-    has_weight_col = "总重量" in text or "WEIGHT" in text or "KGS" in text
-    if "USD" in text:
-        if "TON" in text:
-            return "USD", "USD/TON"
-        # 有总重量列 → 按吨计价
-        if has_weight_col:
-            return "USD", "USD/TON"
-        return "USD", "USD/PC"
-    if "CNY" in text or "RMB" in text or "人民币" in text:
-        if "MPCS" in text or "千件" in text:
-            return "CNY", "CNY/MPCS"
-        return "CNY", "CNY/PC"
-    return "CNY", "CNY/MPCS"
+def _price_column(headers):
+    """Resolve exactly one current-price column, independently of qty/weight headers."""
+    candidates = []
+    for index, header in enumerate(headers):
+        header = " ".join(header.split())
+        named = re.fullmatch(
+            r"(?:unit price|current price|price|本次单价|单价|报价)"
+            r"(?:\s*[:：]?\s*([（(].*[）)]|[A-Z]{3}(?:\s*/.*|\s+PER\s+.*)?))?",
+            header, re.I,
+        )
+        label = named[1] if named else header
+        if not named and not re.match(r"^[A-Z]{3}\s*(?:/|\s+PER\s+)", header, re.I):
+            continue
+        basis = None
+        if label:
+            try:
+                basis = parse_price_unit(label.strip("()（） "))
+            except PricingError:
+                pass
+        candidates.append((index, basis))
+    if len(candidates) > 1:
+        positions = "、".join(str(index + 1) for index, _ in candidates)
+        raise PricingError(f"发现多个本次单价候选列（{positions}），请明确哪一列是本次报价")
+    return candidates[0] if candidates else (None, None)
 
 
 def _extract_buyer_from_rows(rows: list[list[str]], header_idx: int) -> str | None:
@@ -164,11 +177,12 @@ def _parse_standard_rules(rows: list[list[str]], doc: ExtractedDocument) -> dict
     col_map: dict[str, int] = {}
     for i, h in enumerate(headers):
         key = _map_header(h)
+        if key == "weight_kg" and key in col_map:
+            raise PricingError("找到多个公斤计价重量列，请明确本单采用的重量")
         if key and key not in col_map:
             col_map[key] = i
 
-    # 从列头检测货币
-    currency, price_unit = _detect_currency_from_headers(headers)
+    price_idx, basis = _price_column(headers)
 
     # 提取客户名
     buyer_name = _extract_buyer_from_rows(rows, header_idx)
@@ -182,13 +196,13 @@ def _parse_standard_rules(rows: list[list[str]], doc: ExtractedDocument) -> dict
     uom_idx = col_map.get("uom")
     weight_idx = col_map.get("weight_kg")
     kg_idx = col_map.get("kg_mpcs")
+    if kg_idx is None and basis and basis.mode.by_weight:
+        # An explicit rate and kg/1,000 piece weight can establish pricing weight.
+        # Keep the existing packaging fallback for unpriced inquiry templates.
+        kg_idx = next((i for i, label in enumerate(headers)
+                       if re.fullmatch(r"kg\s*/\s*mpcs", label.strip(), re.I)), None)
     qbox_idx = col_map.get("qty_box")
     finish_idx = col_map.get("finish")
-    price_idx = col_map.get("price")
-
-    # 从 meta 获取跨 Sheet 补充价格
-    supp_prices = doc.meta.get("supplementary_prices", {})
-
     has_weight = weight_idx is not None or kg_idx is not None
 
     items = []
@@ -210,20 +224,27 @@ def _parse_standard_rules(rows: list[list[str]], doc: ExtractedDocument) -> dict
         unit = "pcs" if uom_raw in ("pc", "pcs", "件", "只", "个") else uom_raw
         qty = _to_float(row[qty_idx]) if qty_idx < len(row) else 0
         weight = _to_float(row[weight_idx]) if weight_idx is not None and weight_idx < len(row) else None
-        kg = _to_float(row[kg_idx]) if kg_idx is not None and kg_idx < len(row) else None
+        kg = _to_float(row[kg_idx]) if unit == "pcs" and kg_idx is not None and kg_idx < len(row) else None
         qty_box = _to_int(row[qbox_idx]) if qbox_idx is not None and qbox_idx < len(row) else None
         finish = row[finish_idx].strip() if finish_idx is not None and finish_idx < len(row) else None
 
         standard = _extract_standard(desc)
 
-        # 读取价格：优先主 Sheet 价格列，其次跨 Sheet 补充价格
+        # Only the unique current-price column with an explicit basis can supply a price.
         price = None
-        if price_idx is not None and price_idx < len(row):
-            p = _to_float(row[price_idx])
-            if p > 0:
-                price = p
-        if price is None and barcode and barcode in supp_prices:
-            price = supp_prices[barcode]
+        if price_idx is not None and price_idx < len(row) and row[price_idx].strip():
+            raw_price = row[price_idx].strip()
+            if raw_price.lower() != "none":
+                value = _to_float(raw_price)
+                if not math.isfinite(value) or (
+                    value <= 0 and not re.fullmatch(r"0(?:[.,]0+)?", raw_price)
+                ):
+                    raise PricingError(f"单价必须是非负数字：{raw_price!r}（第 {price_idx + 1} 列）")
+                if basis is None:
+                    raise PricingError(
+                        f"第 {price_idx + 1} 列有单价但没有明确币种／计价单位，请核对表头"
+                    )
+                price = value
 
         item = {
             "description_raw": row[desc_idx].strip() if desc_idx < len(row) else "",
@@ -249,8 +270,8 @@ def _parse_standard_rules(rows: list[list[str]], doc: ExtractedDocument) -> dict
         "buyer_name_ru": None,
         "buyer_name_cn": None,
         "format": "standard",
-        "currency": currency,
-        "price_unit": price_unit,
+        "currency": basis.currency if basis else "CNY",
+        "price_unit": basis.label if basis else "CNY/MPCS",
         "has_weight": has_weight,
         "source_file": doc.source_path,
         "items": items,
@@ -328,7 +349,8 @@ Output JSON with this schema:
   "buyer_name_en": "string or null",
   "buyer_name_ru": "string or null",
   "format": "standard" or "washers_mar",
-  "currency": "CNY" or "USD",
+  "currency": "explicit three-letter currency such as CNY, USD, EUR, or null",
+  "price_unit": "explicit rate such as USD/MT, EUR/KG, or null; never guess",
   "items": [
     {
       "description_raw": "original text",
@@ -451,7 +473,7 @@ def _parse_with_llm(doc: ExtractedDocument, cache_dir: str | None = None) -> dic
     # 补充必要字段
     rfq.setdefault("source_file", doc.source_path)
     rfq.setdefault("has_weight", False)
-    rfq.setdefault("price_unit", "CNY/MPCS")
+    rfq.setdefault("price_unit", None)
     # C1/C2:解析来源与截断标记,供 assembler 写入 meta(此前被硬编码丢弃)
     rfq["_parser_model"] = "llm"
     if truncated:

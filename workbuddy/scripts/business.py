@@ -91,7 +91,7 @@ def restore_engine(container):
     return engine
 
 
-def prepare(root, dedicated=False):
+def select_engine(root, dedicated=False):
     if dedicated:
         manifest = Path(__file__).with_name("engine_manifest.json")
         content_id = hashlib.sha256(manifest.read_bytes()).hexdigest()[:24]
@@ -104,7 +104,11 @@ def prepare(root, dedicated=False):
     if engine.is_symlink() or not config.is_file() or config.resolve() != config:
         raise SetupError("这个业务目录缺少可用配置，请检查原目录或选择一个新的空业务目录。")
 
-    return engine, prepare_python(root, dedicated)
+    return engine
+
+
+def prepare(root, dedicated=False):
+    return select_engine(root, dedicated), prepare_python(root, dedicated)
 
 
 def merge_fields(target, changes):
@@ -231,8 +235,10 @@ def main():
             command.extend(["--file", str(path)])
         return subprocess.call(command, cwd=engine)
     with workspace_lock(root):
-        engine, python = prepare(root, dedicated=args.action in ("inspect", "draft"))
-        config = engine / "trade_pipeline/config/config.yaml"
+        uses_shared_config = args.action in ("quote", "terms-review", "writeback")
+        dedicated = uses_shared_config or args.action in ("inspect", "draft")
+        engine, python = prepare(root, dedicated=dedicated)
+        config = engine_config(select_engine(root)) if uses_shared_config else engine_config(engine)
         if args.action == "prepare":
             print("可复用业务配置：" + str(config))
             print("配置版本：" + hashlib.sha256(config.read_bytes()).hexdigest())
@@ -252,7 +258,8 @@ def main():
             command = [
                 str(python), "-I", "-B", str(Path(__file__).with_name("formal.py")),
                 str(engine), args.action, str(args.quotation.resolve(strict=True)),
-                str(args.model.resolve(strict=True)), "--documents", *args.documents,
+                str(args.model.resolve(strict=True)), "--config-file", str(config),
+                "--documents", *args.documents,
             ]
             if args.output_dir:
                 command.extend(["--output-dir", str(args.output_dir.resolve(strict=True))])
@@ -278,7 +285,7 @@ def main():
         command = [
             "--input", str(inquiry), "--order", args.order,
             "--buyer", args.buyer, "--output-dir", str(output), "--quote-only",
-            "--no-catalog-save",
+            "--no-catalog-save", "--config-file", str(config),
         ]
         if review:
             command.extend(["--confirm", str(review)])

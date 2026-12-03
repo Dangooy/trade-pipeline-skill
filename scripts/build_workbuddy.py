@@ -21,6 +21,13 @@ ASSETS = (
     "examples/demo_config.yaml", "examples/sample_inquiry.xlsx", "trade_pipeline",
 )
 ENGINE_UPDATES = {
+    "trade_pipeline/models/amounts.py",
+    "trade_pipeline/pipeline/main.py",
+    "trade_pipeline/pipeline/price_updater.py",
+    "trade_pipeline/understanding/assembler.py",
+    "trade_pipeline/understanding/llm_parser.py",
+    "trade_pipeline/validation/rules.py",
+    "trade_pipeline/writers/quote_writer.py",
     # 打印版式的共享函数放在 base_writer.py，必须与三个 Writer 一起从
     # 工作树覆盖进包，否则打包后会回退到 v1.6.0 的旧 base_writer，
     # Writer 引用的新函数不存在，版式也不一致。
@@ -80,6 +87,9 @@ def build(output: Path, engine_repo: Path = ROOT) -> None:
         engine = Path(tmp)
         manifest = []
         payloads = {}
+        missing = ENGINE_UPDATES - {item.name for item in tar.getmembers() if item.isfile()}
+        if missing:
+            raise ValueError(f"Engine overlay files missing from the archive: {sorted(missing)}")
         for item in sorted(tar, key=lambda item: item.name):
             if not item.isfile():
                 continue

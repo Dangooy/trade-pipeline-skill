@@ -123,8 +123,8 @@ Trade Pipeline supports document work alongside an ERP. Inventory, accounting, t
 
 ## Verification and data handling
 
-- **Local tests.** 439 automated tests passed, including on-demand document combinations and A4 layout fixes for long product descriptions and identifiers.
-- **Mac WorkBuddy 5.11.3.** Two fresh chats with fictional data verified clickable PI/PL drafts, selection of a price basis, and deferring a disputed amount while continuing the packing list. Consolidation after separate runs was verified in an isolated environment.
+- **GitHub v1.6.5 local source preview.** 557 automated tests passed after extracting the archive. These tests do not constitute end-to-end validation of each client.
+- **Earlier WorkBuddy 1.6.4 candidate.** In that round, 439 automated tests passed. Tests with fictional data in Mac WorkBuddy 5.11.3 verified that PI and PL draft links opened and that the packing list could proceed while a disputed amount was left pending. Consolidation after separate runs was tested in isolation. See the [Chinese verification notes](README.md#版本与验证范围) for the separate RC4 repricing test.
 - **Coverage.** The marketplace upgrade path for the final package, Windows WorkBuddy, and equivalent end-to-end interactions on other AI clients remain untested.
 
 The standalone CLI uses local rule-based parsing by default. Enabling `--use-llm` sends relevant RFQ content to the Anthropic API or a configured compatible endpoint. In AI clients, attachment and model data handling depend on the platform and settings.

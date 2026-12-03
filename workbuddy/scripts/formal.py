@@ -17,6 +17,7 @@ else:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from approval import ApprovalUnavailable, approve_on_desktop
 
+PRICING_REVISION = "pricing-contract-v4"
 DOCUMENT_NAMES = {"pi": "形式发票", "pl": "装箱单", "ci": "商业发票"}
 REQUIRED_TERMS = {"payment": "付款条款", "delivery": "交货条款"}
 PLACEHOLDER = re.compile(
@@ -153,10 +154,13 @@ def review_and_write(config_path, quotation_path, model_path, *, review=False, r
         raise FormalError("无法回填单价，请核对报价单和对应的订单模型。") from exc
 
     issues = prices["errors"] + prices["warnings"] + blocking_checks(model, documents)
+    if set(documents) & {"ci", "pl"}:
+        issues.append("旧报价回写入口仅有报价与订单模型。请用 documents 加入本单出货资料，核对实际数量、开票价与包装。")
     ready = not (missing or issues)
     binding = json.dumps({
         "paths": {key: str(path.resolve()) for key, path in paths.items()},
         "revisions": revisions,
+        "pricing_contract": PRICING_REVISION,
         "documents": documents,
         "output": str(output_dir),
     }, sort_keys=True).encode()
@@ -245,13 +249,14 @@ def main():
     parser.add_argument("quotation", type=Path)
     parser.add_argument("model", type=Path)
     parser.add_argument("--review-token")
+    parser.add_argument("--config-file", type=Path)
     parser.add_argument("--documents", nargs="+", choices=DOCUMENT_NAMES, default=["pi"])
     parser.add_argument("--output-dir", type=Path)
     args = parser.parse_args()
     sys.path.insert(0, str(args.engine))
     try:
         review_and_write(
-            args.engine / "trade_pipeline/config/config.yaml",
+            args.config_file or args.engine / "trade_pipeline/config/config.yaml",
             args.quotation, args.model, review=args.action == "terms-review",
             review_token=args.review_token, documents=args.documents, output_dir=args.output_dir,
         )

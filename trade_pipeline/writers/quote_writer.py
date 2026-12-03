@@ -4,6 +4,8 @@ writers/quote_writer.py — Quotation generator with UUID anchor column
 Includes seller header, product table with hidden UUID column,
 and footer terms section (matching PI/CI/PL layout).
 """
+from ..models.amounts import amount_formula, check_terms_currency, document_basis
+
 from openpyxl import Workbook
 from openpyxl.styles import Font, Alignment, PatternFill, Border, Side
 from openpyxl.utils import get_column_letter
@@ -54,8 +56,9 @@ class QuoteWriter(BaseWriter):
         model = self.model
         items = model.items
         order_no = model.order.order_no
-        currency = model.order.currency or "CNY"
-        price_unit = model.order.price_unit or f"{currency}/MPCS"
+        basis = document_basis(model.order.price_unit, model.order.currency, items)
+        check_terms_currency(self.terms, basis)
+        currency, price_unit = basis.currency, basis.label
         date = model.order.date
         has_weight = model.derived.has_weight or False
 
@@ -71,12 +74,13 @@ class QuoteWriter(BaseWriter):
         LAST_COL_IDX = 8
         uuid_col_idx = NCOLS + 1
 
+        qty_header = "Qty (pcs)" if all(item.unit == "pcs" for item in items) else "Qty"
         if has_weight:
-            HEADERS = ["No.", "Barcode", "Description", "UOM", "Qty (pcs)",
-                       f"Unit Price\n({price_unit})", "Weight\n(KG/MPCS)", "Qty/Box"]
+            HEADERS = ["No.", "Barcode", "Description", "UOM", qty_header,
+                       f"Unit Price\n({price_unit})", "Net Weight\n(kg)", "Qty/Box"]
             col_widths = [5, 16, 50, 5.5, 12, 16, 13, 8]
         else:
-            HEADERS = ["No.", "Barcode", "Description", "UOM", "Qty (pcs)",
+            HEADERS = ["No.", "Barcode", "Description", "UOM", qty_header,
                        f"Unit Price\n({price_unit})", f"Amount\n({currency})", "Qty/Box"]
             col_widths = [5, 16, 50, 5.5, 12, 16, 16, 8]
 
@@ -183,7 +187,6 @@ class QuoteWriter(BaseWriter):
         row += 1
 
         # ── Data rows ──────────────────────────────────────────
-        from ..models.amounts import amount_formula, PricingMode
         data_start_row = row
         no = 1
         for item in items:
@@ -195,14 +198,13 @@ class QuoteWriter(BaseWriter):
             if has_weight:
                 col7_val = getattr(item, "weight_kg", None)
             else:
-                mode = PricingMode.from_price_unit(price_unit)
-                if mode is PricingMode.PER_TON:
+                if basis.mode.by_weight:
                     # 吨计价需重量数据，非重量模式无从计算，诚实留空
                     col7_val = None
                 else:
                     col7_val = None
                     col7_formula = amount_formula(
-                        price_unit, qty_cell=f"E{row}", weight_cell=f"E{row}",
+                        basis, qty_cell=f"E{row}", weight_cell=f"E{row}",
                         price_cell=f"F{row}")
             vals = [no, getattr(item, "barcode", ""), item.description,
                     getattr(item, "unit", "pcs"), item.quantity,

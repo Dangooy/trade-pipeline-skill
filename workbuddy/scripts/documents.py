@@ -6,6 +6,7 @@ import re
 import sys
 import time
 from datetime import date
+from decimal import Decimal
 from pathlib import Path
 
 if not __package__:
@@ -21,7 +22,7 @@ if __package__:
     from .order_store import OrderStore, OrderStoreError, digest, file_digest, json_bytes
     from .business import SetupError, workspace_lock
     from .delivery import delivery_markdown
-    from .formal import DOCUMENT_NAMES, EMPTY_TERM, PLACEHOLDER, missing_terms
+    from .formal import DOCUMENT_NAMES, EMPTY_TERM, PLACEHOLDER, PRICING_REVISION, missing_terms
     from .intake import put
     from .workbook_output import save_workbook
 else:
@@ -30,7 +31,7 @@ else:
     from order_store import OrderStore, OrderStoreError, digest, file_digest, json_bytes
     from business import SetupError, workspace_lock
     from delivery import delivery_markdown
-    from formal import DOCUMENT_NAMES, EMPTY_TERM, PLACEHOLDER, missing_terms
+    from formal import DOCUMENT_NAMES, EMPTY_TERM, PLACEHOLDER, PRICING_REVISION, missing_terms
     from intake import put
     from workbook_output import save_workbook
 
@@ -51,10 +52,11 @@ ITEMS = {
     "description": "品名", "spec": "规格", "material": "材质", "finish": "表面处理",
     "quantity": "报价数量", "unit": "单位", "unit_price": "报价单价",
     "quoted_weight_kg": "报价净重 (kg)", "shipped_quantity": "实际出货数量",
+    "line_gross_kg": "本行实际毛重 (kg)",
     "invoice_unit_price": "本单开票单价", "net_kg": "实际净重 (kg)", "cartons": "实际箱数",
 }
 NUMBERS = {
-    "quantity", "unit_price", "quoted_weight_kg", "shipped_quantity",
+    "quantity", "unit_price", "quoted_weight_kg", "shipped_quantity", "line_gross_kg",
     "invoice_unit_price", "net_kg", "cartons", "gross_kg", "pallets", "measurement_m3",
 }
 COMMON = ("seller", "buyer", "payment", "delivery", "port_loading", "date")
@@ -71,7 +73,7 @@ DOC_DETAILS = {
 DOC_ITEMS = {
     "pi": ("quantity", "unit", "unit_price", "quoted_weight_kg"),
     "ci": ("quantity", "unit", "shipped_quantity", "invoice_unit_price", "net_kg"),
-    "pl": ("quantity", "unit", "shipped_quantity", "net_kg", "cartons"),
+    "pl": ("quantity", "unit", "shipped_quantity", "net_kg", "cartons", "line_gross_kg"),
 }
 PRODUCT = ("description", "spec", "material", "finish")
 
@@ -130,33 +132,40 @@ def values(data, prefix, fields, *, formal=False):
     }
 
 
-def calculate_amount(details, row, kind):
-    from trade_pipeline.models.amounts import compute_amount
+def _line_amount(details, row, kind):
+    from trade_pipeline.models.amounts import (
+        PricingError, check_terms_currency, line_amount, parse_price_unit,
+    )
 
     quantity_key, price_key, weight_key = {
         "pi": ("quantity", "unit_price", "quoted_weight_kg"),
         "ci": ("shipped_quantity", "invoice_unit_price", "net_kg"),
     }[kind]
-    unit = normalize_unit(row.get("unit"))
     currency = details.get("currency", "").strip().upper()
-    basis = details.get("price_unit", "").strip().upper()
-    per_thousand = re.fullmatch(
-        r"([A-Z]{3})(?:\s*/\s*|\s+PER\s+)(?:1,000|1000)\s*(?:PCS?|PIECES)", basis,
-    )
-    if per_thousand:
-        basis = f"{per_thousand[1]}/MPCS"
-    basis_currency, _, key = basis.partition("/")
-    unit_for_basis = {"PC": "pcs", "PCS": "pcs", "MPCS": "pcs", "KG": "kgs", "KGS": "kgs"}
-    if (not re.fullmatch(r"[A-Z]{3}", currency) or currency != basis_currency
-            or key not in {*unit_for_basis, "TON"} or not unit):
+    if not re.fullmatch(r"[A-Z]{3}", currency):
+        raise PricingError("缺少明确的单据币种")
+    basis = parse_price_unit(details.get("price_unit"), currency=currency)
+    check_terms_currency(details, basis)
+    unit = normalize_unit(row.get("unit"))
+    quantity = row.get(quantity_key)
+    if not unit or quantity is None or quantity <= 0:
+        raise PricingError("缺少明确的商品数量及单位")
+    if unit != "pcs" and not basis.mode.by_weight:
+        raise PricingError("按件计价需要件数，不能将重量当作件数")
+    weight = row.get(weight_key)
+    if basis.mode.by_weight and not weight:
+        raise PricingError(f"当前按 {basis.label} 计价，缺少计价净重 (kg)，不能用毛重或件数替代")
+    return line_amount(basis, quantity, weight, row.get(price_key), unit=unit)
+
+
+def calculate_amount(details, row, kind, *, decimal=False):
+    from trade_pipeline.models.amounts import PricingError
+
+    try:
+        amount = _line_amount(details, row, kind)
+    except PricingError:
         return None
-    quantity, price, weight = (row.get(key) for key in (quantity_key, price_key, weight_key))
-    if (quantity is None or quantity <= 0 or price is None
-            or (key == "TON" and weight is None)
-            or (key != "TON" and unit != unit_for_basis[key])):
-        return None
-    amount = compute_amount(basis, quantity, weight, price)
-    return amount if math.isfinite(amount) else None
+    return amount if decimal else float(amount)
 
 
 def fields_for(data, kind, formal):
@@ -170,7 +179,7 @@ def fields_for(data, kind, formal):
     return {key: details[key] for key in DOC_DETAILS[kind] if key in details}, rows
 
 
-def readiness(data, kind):
+def readiness(data, kind, rejected=()):
     details, rows = fields_for(data, kind, True)
     required = list(COMMON)
     if kind != "pl":
@@ -210,10 +219,17 @@ def readiness(data, kind):
         quantity = row.get("quantity" if kind == "pi" else "shipped_quantity")
         if normalize_unit(row.get("unit")) == "pcs" and quantity is not None and int(quantity) != quantity:
             absent.append("件数须为整数")
+        if kind == "pl" and "line_gross_kg" in row and row["line_gross_kg"] < row.get("net_kg", 0):
+            absent.append("本行毛重小于净重，请核对")
         if kind == "pl" and row.get("cartons") == 0:
             absent.append("实际箱数须大于零")
-        if kind != "pl" and calculate_amount(details, row, kind) is None:
-            absent.append("金额待核算（核对数量、重量、价格、币种和计价单位）")
+        if kind != "pl":
+            from trade_pipeline.models.amounts import PricingError
+
+            try:
+                _line_amount(details, row, kind)
+            except PricingError as exc:
+                absent.append(f"金额待核算（{exc}）")
         if absent:
             missing.append(f"第 {index} 项：" + "、".join(absent))
     if len(units) != 1 or None in units:
@@ -222,6 +238,18 @@ def readiness(data, kind):
         row.get("net_kg", 0) for row in rows
     ) - 1e-8:
         missing.append("实际总毛重小于已知净重之和，请核对")
+    if kind == "pl" and "gross_kg" in details:
+        minimum_gross = sum(
+            Decimal(str(row.get("line_gross_kg", row.get("net_kg", 0)))) for row in rows
+        )
+        if Decimal(str(details["gross_kg"])) < minimum_gross:
+            missing.append(f"实际总毛重低于各行合计下限 {minimum_gross:f} kg（缺行毛重时按本行净重核对）")
+    for address in rejected:
+        section, _, key = address.rpartition(".")
+        relevant = DOC_DETAILS[kind] if section == "details" else (*PRODUCT, *DOC_ITEMS[kind])
+        if key in relevant and not (kind != "pi" and key == "quantity"):
+            label = DETAILS[key] if section == "details" else f"第 {section.split('.')[1]} 项{ITEMS[key]}"
+            missing.append(f"{label}来源待核实")
     return missing
 
 
@@ -336,7 +364,7 @@ def write_draft(path, data, order, kind, missing, version):
         put(sheet, footer, len(columns) + 1, total).number_format = "#,##0.00"
     else:
         put(sheet, footer, 1, "实际合计")
-        for key in ("shipped_quantity", "net_kg", "cartons"):
+        for key in ("shipped_quantity", "net_kg", "cartons", "line_gross_kg"):
             known = [row.get(key) for row in verified_rows]
             total = None if None in known else sum(known)
             put(sheet, footer, columns.index(key) + 1, total)
@@ -405,7 +433,8 @@ def write_formal(path, data, order, kind, version):
     else:
         lines = [
             PackingLine(item.description, "", item.quantity, item.weight_kg,
-                        row["cartons"], item.weight_kg / row["cartons"])
+                        row["cartons"], item.weight_kg / row["cartons"],
+                        gross_weight_kg=row.get("line_gross_kg"))
             for item, row in zip(items, rows, strict=True)
         ]
         summary = {
@@ -428,12 +457,18 @@ def signature(data, kind, status):
     evidence = data["evidence"]
     keys = [f"details.{key}" for key in details]
     keys += [f"items.{row}.{key}" for row, fields in enumerate(rows, 1) for key in fields]
-    return digest(json_bytes([details, rows, {key: evidence[key] for key in keys}]))
+    payload = [details, rows, {key: evidence[key] for key in keys}]
+    if kind != "pl":
+        payload.append(PRICING_REVISION)
+    elif status == "formal" and details.get("pallets") in (0, 1):
+        # Reissue older PLs whose printed pallet statement changes.
+        payload.append("pl-pallet-footer-v2")
+    return digest(json_bytes(payload))
 
 
 def confirm_actuals(store, raw, facts, identifier, source_hashes, snapshot):
     if not identifier:
-        raise DocumentError("没有需由本人核对的实际开票、出货或包装数据。")
+        raise DocumentError("没有需由本人核对的单价、计价单位、计价净重、实际开票、出货或包装数据。")
     if store.manual_verified(identifier):
         return {"order": store.order, "status": "actuals_verified"}
     fields = facts["fields"]
@@ -441,16 +476,18 @@ def confirm_actuals(store, raw, facts, identifier, source_hashes, snapshot):
         f"{DETAILS[key]}：{fields[f'details.{key}']}"
         for key in DETAILS if f"details.{key}" in fields
     ]
-    for index, row in enumerate(raw["items"], 1):
+    for index, product in enumerate(facts["products"], 1):
         selected = [f"{ITEMS[key]}：{fields[f'items.{index}.{key}']}"
                     for key in ITEMS if f"items.{index}.{key}" in fields]
         if selected:
-            summaries.append(f"第 {index} 项 {row.get('description', '')} "
-                             f"{row.get('spec', '')} · " + "；".join(selected))
-    message = (f"订单：{store.order}\n请本人对照实际开票、出货或称重记录核对。"
-               "如果仅有报价请点取消。此操作只核实资料。\n" + "\n".join(summaries))
+            identity = " · ".join(product[key] for key in PRODUCT if product[key])
+            if product["unit"]:
+                identity += f"（数量单位：{product['unit']}）"
+            summaries.append(f"第 {index} 项 {identity} · " + "；".join(selected))
+    message = (f"订单：{store.order}\n请本人依据本单原始资料核对以下条款、商品和实际记录。"
+               "报价计价重量须为本行总净重（kg）。报价资料不能证明实际字段。此操作只核实资料。\n" + "\n".join(summaries))
     if len(message) > 1800:
-        raise DocumentError("待人工核对的实际数据较多，请提供带商品行的实际出货或装箱表。")
+        raise DocumentError("待人工核对的资料较多，请提供带商品和单价行的报价、出货或装箱表。")
     try:
         approved = approve_on_desktop(message, verifying_actuals=True)
     except ApprovalUnavailable as exc:
@@ -480,14 +517,15 @@ def current_receipt(store, current, pending, snapshot, documents, expected_sourc
     raw = current["data"]
     facts = manual_facts(raw)
     attestation = digest(json_bytes(facts)) if facts else None
-    accepted, _ = verified_data(raw, sources, store.manual_verified(attestation)) if source_matches else ({}, [])
+    accepted, rejected = verified_data(raw, sources, store.manual_verified(attestation)) if source_matches else ({}, [])
     files = {}
     blocked = []
     for kind, record in current.get("artifacts", {}).items():
         if source_matches:
             try:
                 store.check_file(kind, record)
-                if record["status"] == "formal" and readiness(accepted, kind):
+                if (record["signature"] != signature(accepted, kind, record["status"])
+                        or (record["status"] == "formal" and readiness(accepted, kind, rejected))):
                     blocked.append(kind)
                 else:
                     files[kind] = record
@@ -583,6 +621,7 @@ def run(root, action, order, documents, sources=(), snapshot=None, review_token=
     stale = {
         kind for kind, record in artifacts.items()
         if signature(data, kind, record["status"]) != record["signature"]
+        or (record["status"] == "formal" and readiness(data, kind, rejected))
     }
     selected = set(documents or ())
     if action == "check":
@@ -598,12 +637,12 @@ def run(root, action, order, documents, sources=(), snapshot=None, review_token=
         for kind in selected:
             if kind in artifacts:
                 store.check_file(kind, artifacts[kind])
-    checks = {kind: readiness(data, kind) for kind in selected}
+    checks = {kind: readiness(data, kind, rejected) for kind in selected}
     ready = tuple(kind for kind in selected if not checks[kind])
     results = {}
     for kind in selected:
         details, rows = fields_for(data, kind, True)
-        amounts = [calculate_amount(details, row, kind) for row in rows] if kind != "pl" else []
+        amounts = [calculate_amount(details, row, kind, decimal=True) for row in rows] if kind != "pl" else []
         actual_fields = DOC_ITEMS[kind]
         results[kind] = {
             "missing": checks[kind], "can_issue": kind in ready,
@@ -612,9 +651,10 @@ def run(root, action, order, documents, sources=(), snapshot=None, review_token=
                 {key: value for key, value in row.items() if key in (*PRODUCT, *actual_fields)}
                 for row in rows
             ],
-            "amount": None if not amounts or None in amounts else sum(amounts),
+            "amount": None if not amounts or None in amounts else float(sum(amounts)),
         }
-    binding = [str(root), order, selected, ready, raw, source_hashes, state_hash, manual_verified]
+    binding = [str(root), order, selected, ready, raw, source_hashes, state_hash, manual_verified,
+               PRICING_REVISION]
     if action in ("check", "review"):
         payload = {
             "order": order, "documents": results, "unverified_actuals": rejected,
@@ -631,7 +671,7 @@ def run(root, action, order, documents, sources=(), snapshot=None, review_token=
         return payload
     if action == "formal":
         if not ready or not review_token or not re.fullmatch(r"\d+\.[a-f0-9]{64}", review_token):
-            raise DocumentError("没有可正式出单的范围，或缺少本次核对编号。")
+            raise DocumentError("没有可正式出单的范围，或缺少本次核对编号，请重新核对。")
         issued, key = review_token.split(".")
         issued = int(issued)
         if not 0 <= time.time() - issued < REVIEW_SECONDS or key != digest(json_bytes([issued, binding])):
