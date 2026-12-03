@@ -26,7 +26,7 @@ Trade Pipeline 是一款从真实制造业外贸工作中发展出来的**开源
 
 项目提供适用于 Codex、谷歌反重力（Google Antigravity）、Claude Code 的仓库技能、独立命令行工具和 WorkBuddy 市场版。各入口的安装方式和验证范围见下文。
 
-**[快速开始](#快速开始)** · **[查看单据效果](#单据效果预览)** · **[版本记录](https://github.com/Dangooy/trade-pipeline-skill/releases)** · **[技术文档](README_DEV.md)**
+**[快速开始](#快速开始)** · **[查看单据效果](#单据效果预览)** · **[v1.6.5 更新与源码下载](https://github.com/Dangooy/trade-pipeline-skill/releases/tag/v1.6.5)** · **[版本记录](https://github.com/Dangooy/trade-pipeline-skill/releases)** · **[技术文档](README_DEV.md)**
 
 ---
 
@@ -180,7 +180,7 @@ pip install -e .
 
 ### 方式二：在 WorkBuddy 中使用
 
-> 以下是 WorkBuddy 1.6.4 本地候选的用法。商店更新等 Logo 调整后另行安排，安装时请以市场显示的版本为准。
+> [GitHub v1.6.5](https://github.com/Dangooy/trade-pipeline-skill/releases/tag/v1.6.5) 发布的是仓库源码，不能作为 WorkBuddy 技能安装包。WorkBuddy 技能通过技能市场单独发布，安装和升级请以市场显示的版本为准。
 
 如果你希望通过 AI 对话直接处理外贸单证，可以选择 WorkBuddy 发行版本。
 
@@ -346,7 +346,8 @@ Trade Pipeline 主要关注外贸业务资料与单据处理，可以作为现�
 
 | 版本或用例 | 验证结果 |
 |---|---|
-| **GitHub v1.6.5 本地源码预览** | 解包后 557 项自动化测试通过。RC6 的原表核对、重量和币种拦截已通过解包入口测试，尚待客户端实测。 |
+| **GitHub v1.6.5 正式源码** | 最终源码归档（RC9）解包后通过 567 项自动化测试。 |
+| **WorkBuddy 1.6.4 本地候选 RC9** | 在 Mac WorkBuddy 5.11.3 用虚构订单实测：总毛重不足时在确认前拦截；正常单经本人确认后只生成一份正式装箱单，Excel 的件数、箱数及各行和整票重量与原表一致。 |
 | **WorkBuddy 1.6.4 计价候选 RC4** | 在 Mac WorkBuddy 5.11.3 用同一笔虚构订单验证两次真人改价确认。€0.72／件确认后取得 €1,800 对应的核对编号。改为 €0.82／件后，第二次确认前没有新编号，确认后才取得 €2,050 对应的新编号。该用例只核对到编号，未生成正式件。 |
 | **RC4 独立隔离测试** | 验证旧资料确认记录和旧核对编号均会被拒绝。 |
 | **更早的 WorkBuddy 1.6.4 联单汇总候选** | 当时有 439 项自动化测试通过。Mac 虚构用例验证过联单工作稿和附件交付，分次生成后集中交付在隔离环境验证。 |
