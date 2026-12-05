@@ -16,7 +16,7 @@ Trade Pipeline is an open-source AI skill and document engine built from day-to-
 
 [中文](README.md) | **English** | [Русский](README_RU.md) | [Technical documentation (Chinese)](README_DEV.md)
 
-[Quick start](#quick-start) · [Document examples](#document-examples) · [Release notes](https://github.com/Dangooy/trade-pipeline-skill/releases)
+[Quick start](#quick-start) · [Document examples](#document-examples) · [v1.6.5 release and source download](https://github.com/Dangooy/trade-pipeline-skill/releases/tag/v1.6.5) · [All releases](https://github.com/Dangooy/trade-pipeline-skill/releases)
 
 ## Why it exists
 
@@ -88,7 +88,7 @@ For direct or scripted use, run `python -m trade_pipeline --help`. See the [tech
 
 ### WorkBuddy
 
-> WorkBuddy 1.6.4 is pending marketplace publication. The 1.6.4 workflow below applies once that version is available there.
+> [GitHub v1.6.5](https://github.com/Dangooy/trade-pipeline-skill/releases/tag/v1.6.5) is a source release, not a WorkBuddy install package. The WorkBuddy skill is distributed separately. Check the Skill Marketplace listing for the version available to install or upgrade.
 
 In WorkBuddy, open the Skill Marketplace, search for **外贸单证管线** (Trade Document Pipeline), and install the skill. Check the version shown in the marketplace. Choose the skill in a new chat.
 
@@ -123,7 +123,8 @@ Trade Pipeline supports document work alongside an ERP. Inventory, accounting, t
 
 ## Verification and data handling
 
-- **GitHub v1.6.5 local source preview.** 557 automated tests passed after extracting the archive. These tests do not constitute end-to-end validation of each client.
+- **GitHub v1.6.5 source release.** The final source archive (RC9) passed 567 automated tests after extraction.
+- **WorkBuddy 1.6.4 local candidate (RC9).** With fictional orders in WorkBuddy 5.11.3 on macOS, the workflow blocked an insufficient total gross weight before confirmation. After user confirmation, the valid order produced one formal packing list with quantities, carton counts, and line and shipment weights matching the source records.
 - **Earlier WorkBuddy 1.6.4 candidate.** In that round, 439 automated tests passed. Tests with fictional data in Mac WorkBuddy 5.11.3 verified that PI and PL draft links opened and that the packing list could proceed while a disputed amount was left pending. Consolidation after separate runs was tested in isolation. See the [Chinese verification notes](README.md#版本与验证范围) for the separate RC4 repricing test.
 - **Coverage.** The marketplace upgrade path for the final package, Windows WorkBuddy, and equivalent end-to-end interactions on other AI clients remain untested.
 
