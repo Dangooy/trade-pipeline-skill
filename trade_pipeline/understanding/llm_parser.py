@@ -100,6 +100,10 @@ def _map_header(header: str) -> str | None:
         return "kg_mpcs"
     if h in {"每箱数量", "箱入数", "quantity in box", "qty per carton", "qty per box"}:
         return "qty_box"
+    # Do not promote pack sizes, carton counts or minimums to order quantities.
+    if re.search(r"\b(?:pack(?:et|age|aging|ing|s)?|cartons?|box(?:es)?|moq|minimum)\b|包装|每包|每箱|起订|箱数",
+                 h.replace("_", " ")):
+        return None
     if h in {"quantity", "ordered quantity"}:
         return "quantity"
     if h in {"name", "product", "product name", "item description"}:
@@ -211,6 +215,10 @@ def _parse_standard_rules(rows: list[list[str]], doc: ExtractedDocument) -> dict
 
     # 列索引
     no_idx = col_map.get("no")
+    if "quantity" not in col_map and any(
+        re.search(r"\b(?:packet|pack|package|packing)\b|每包|包装数量", h, re.I) for h in headers
+    ):
+        raise PricingError("包装量不能代替订购量，请确认采购数量与单位")
     if "description" not in col_map or "quantity" not in col_map:
         raise PricingError("未找到明确的商品和订购数量表头，请核对工作表")
     desc_idx = col_map["description"]

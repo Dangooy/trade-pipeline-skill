@@ -17,7 +17,7 @@ _UNITS = {
     "tons": r"tons?|mt|吨",
     "pairs": r"pairs?|对|пар",
 }
-_BAD = r"price|amount|单耗|每套|单价|kg/1000|千只|weight|每盒|总价|金额|minimum|合计金额|gross|net weight|kg/mpcs|per box|box qty|box pcs|minimum|moq|цена|单价|金额|单重|包装|每箱|起订|箱数|千件|千对|箱入|千支"
+_BAD = r"pack(?:et|age|aging|ing|s)?|carton|\bbox(?:es)?\b|每包|price|amount|单耗|每套|单价|kg/1000|千只|weight|每盒|总价|金额|minimum|合计金额|gross|net weight|kg/mpcs|per box|box qty|box pcs|minimum|moq|цена|单价|金额|单重|包装|每箱|起订|箱数|千件|千对|箱入|千支"
 
 
 def _value(ws, ref):
@@ -142,6 +142,18 @@ def _check(ws, b, n, item, headers):
                 ws.cell(h, siblings.index(s) + 1).column_letter for s in ("box pcs", "box qty")
             ]:
                 raise PricingError("须用每箱件数和箱数交叉核对")
+    if "万" in raw:
+        coefficient, _, suffix = raw.partition("万")
+        if (
+            q == d
+            or unit != "pcs"
+            or suffix.strip() not in {"个", "件", "片", "只", "支"}
+            or not re.fullmatch(r"[1-9][0-9]*", coefficient.strip())
+        ):
+            raise PricingError(f"{q} 万件换算依据不足")
+        raw = str(int(coefficient) * 10000)
+        item["source_quantity"] = _value(ws, q)
+        item["quantity_scale"] = 10000
     if not desc or item["description_raw"] != desc or not re.fullmatch(r"\d+(?:\.\d+)?", raw):
         raise PricingError(f"{q} 商品或数量与原表不符")
     value = Decimal(raw)
@@ -170,6 +182,58 @@ def _check(ws, b, n, item, headers):
         item["verified_factors"] = coords
 
 
+def _reserved_tail(ws, blocks, seen):
+    """Recognize only an empty formula tail closed by an exact same-column SUM.
+
+    No formula result is trusted. The detail evidence must be contiguous and literal.
+    All skipped rows remain visible to the reviewer.
+    """
+    if len(blocks) != 1 or len(blocks[0]["rows"]) != 1:
+        return set()
+    b = blocks[0]
+    if b["description"] == b["quantity"]:
+        return set()
+    first, last = b["rows"][0]
+    q, d = b["quantity"], b["description"]
+    if len(seen) != last - first + 1:
+        return set()
+    for n, row in enumerate(ws.iter_rows(min_row=last + 1), start=last + 1):
+        if ws.row_dimensions[n].hidden:
+            return set()
+        expected = f"=SUM({q}{first}:{q}{n - 1})"
+        if ws[q + str(n)].value == expected and any(
+            str(c.value).strip().casefold() in {"total", "合计", "总计"} for c in row
+        ):
+            # No literal quantities in other columns of the summary.
+            if any(
+                c.value is not None
+                and c.data_type != "f"
+                and (c.data_type != "s" or re.search(r"\d", str(c.value)))
+                for c in row
+            ):
+                return set()
+            for c in row:
+                if c.data_type == "f" and not re.fullmatch(
+                    rf"=SUM(?:PRODUCT)?\([A-Z]{{1,3}}{first}:[A-Z]{{1,3}}{n - 1}(?:,[A-Z]{{1,3}}{first}:[A-Z]{{1,3}}{n - 1})*\)",
+                    str(c.value),
+                ):
+                    return set()
+            return set(range(last + 1, n + 1))
+        if ws[q + str(n)].value is not None or ws[d + str(n)].value is not None:
+            return set()
+        for cell in row:
+            if cell.value is None or cell.value in ("USD", "CNY", "EUR"):
+                continue
+            if cell.data_type != "f" or not re.fullmatch(
+                r"=[A-Z0-9(),*/.+<> =$-]+", str(cell.value)
+            ):
+                return set()
+            refs = re.findall(r"[A-Z]{1,3}(\d+)", cell.value)
+            if not refs or any(ref != str(n) for ref in refs):
+                return set()
+    return set()
+
+
 def verify(data, plan, items):
     book = load_workbook(BytesIO(data), data_only=False)
     try:
@@ -185,6 +249,7 @@ def verify(data, plan, items):
                     seen.add(n)
         if not seen or len(seen) != len(items):
             raise PricingError("输出条数不一致")
+        reserved = _reserved_tail(ws, plan["blocks"], seen)
         ignored = []
         for row in ws.iter_rows():
             n = row[0].row
@@ -194,6 +259,8 @@ def verify(data, plan, items):
             if not cells:
                 continue
             ignored.append(n)
+            if n in reserved:
+                continue
             for c in cells:
                 if re.fullmatch(
                     r"(?:FOB\s+)?(?:unit\s+)?price\s*/\s*1000\s*pcs", str(c.value).strip(), re.I
@@ -202,7 +269,11 @@ def verify(data, plan, items):
                 if (
                     c.data_type in {"n", "f"}
                     or re.fullmatch(r"\s*[\d,. ]+\s*", str(c.value))
-                    or re.search(r"\d\s*(?:pcs?|pieces?|件|对|公斤|kg)\s*$", str(c.value), re.I)
+                    or re.search(
+                        r"\d\s*(?:万\s*)?(?:pcs?|pieces?|件|个|片|只|支|对|公斤|kg)\s*$",
+                        str(c.value),
+                        re.I,
+                    )
                 ):
                     if not any(
                         b.get("header") == n and c.coordinate in b.get("multiply", [])
@@ -216,6 +287,7 @@ def verify(data, plan, items):
             review_only=True,
             review="请核对未映射行、其他表、单位与商品语义",
             skipped_rows=ignored,
+            reserved_and_total_rows=sorted(reserved),
             items=items,
         )
     finally:

@@ -101,3 +101,50 @@ def test_no_issuance(tmp_path, monkeypatch, capsys):
     main()
     assert json.loads(capsys.readouterr().out)["review_only"]
     assert before == {p: p.read_bytes() for p in tmp_path.iterdir()}
+
+
+@pytest.mark.parametrize(
+    "title", ["Packet Qty", "Package Qty pcs", "Qty/pack", "每包数量", "MOQ Qty"]
+)
+def test_pack_size_is_never_an_order(tmp_path, title):
+    from trade_pipeline.extractors.excel_extractor import extract
+    from trade_pipeline.understanding.llm_parser import parse
+
+    p, t = case(tmp_path, [["Description", title, "Unit /1000pcs"], ["M8", 20, None]])
+    with pytest.raises(PricingError):
+        parse(extract(str(p)), use_llm=False)
+    with pytest.raises(PricingError):
+        mapping.execute(p, t)
+
+
+def test_scale_recomputed_by_verifier(tmp_path):
+    p, t = case(tmp_path, [["规格", "数量/个"], ["M6", "7万个"]])
+    items = mapping.execute(p, t)["items"]
+    assert items[0]["quantity"] == 70000 and items[0]["quantity_scale"] == 10000
+    items[0]["quantity"] = 7
+    with pytest.raises(PricingError):
+        verify(p.read_bytes(), json.loads(t.read_text()), items)
+
+
+@pytest.mark.parametrize("raw", ["3万对", "1.2万个", "12万", "0万个", "3万公斤"])
+def test_do_not_guess_scales(tmp_path, raw):
+    with pytest.raises(PricingError):
+        mapping.execute(*case(tmp_path, [["规格", "数量/个"], ["M6", raw]]))
+
+
+def test_bounded_tail(tmp_path):
+    rows = [
+        ["Name", "Qty pcs", "Cartons"],
+        ["M8", 80, "=B2/20"],
+        [None, None, "=B3/20"],
+        ["Total", "=SUM(B2:B3)", "=SUM(C2:C3)"],
+    ]
+    result = mapping.execute(*case(tmp_path, rows))
+    assert result["reserved_and_total_rows"] == [3, 4]
+    assert len(result["items"]) == 1
+    for bad in [["M9", 50, None], [None, "=B2", None], [None, None, "=B4/20"], [None, None, 50]]:
+        with pytest.raises(PricingError):
+            mapping.execute(*case(tmp_path, rows[:2] + [bad, rows[-1]]))
+    rows[-1][1] = "=SUM(B3:B3)"
+    with pytest.raises(PricingError):
+        mapping.execute(*case(tmp_path, rows))

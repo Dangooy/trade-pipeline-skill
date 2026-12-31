@@ -60,7 +60,9 @@ python -m trade_pipeline --review-rfq --input "inquiry.xlsx" --rfq-outline
 python -m trade_pipeline --review-rfq --input "inquiry.xlsx" --rfq-plan "mapping.json"
 ~~~
 
-查验 source_row、quantity_cell、verified_factors、unit_inferred、skipped_rows 和 other_sheets。特别检查同规格不同等级、备注或合计被误算、空白规格和未映射文本行。程序校验不能代替语义复核。格式错误可据原表修订，业务歧义须列出具体问题。结果只供预览，不进入订单、价格回写或出单。完成后清理临时映射，用户需要复跑时私下留存。
+当 AI 判定缺量或单位未确认时，即使旧规则能返回明细也要暂停。Packet Qty 是包装量，Unit /1000pcs 是计价口径，两者都不能证明采购数量。
+
+查验 source_row、quantity_cell、verified_factors、unit_inferred、skipped_rows 和 other_sheets。整数“万个／万件”等按 quantity_scale 对照 source_quantity 复算。reserved_and_total_rows 表示程序排除的预留区及合计行，必须回看原表。程序未计算 Excel 公式，也未验证合计缓存。特别检查同规格不同等级、备注或合计被误算、空白规格和未映射文本行。程序校验不能代替语义复核。格式错误可据原表修订，业务歧义须列出具体问题。结果只供预览，不进入订单、价格回写或出单。完成后清理临时映射，用户需要复跑时私下留存。
 
 ## 报价、校验和正式单据
 

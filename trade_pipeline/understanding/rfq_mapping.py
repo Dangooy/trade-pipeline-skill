@@ -96,6 +96,10 @@ def _extract(ws, block, n):
         if not match:
             raise PricingError(f"第 {n} 行没有明确的行末件数，请核实数量、千分位和件/对")
         desc, raw = match.groups()
+    elif block["unit"] == "pcs":
+        scaled = re.fullmatch(r"([1-9][0-9]*)\s*万\s*[个件片只支]", raw)
+        if scaled:
+            raw = scaled[1] + "0000"
     if not re.fullmatch(r"\d+(?:\.\d+)?", raw):
         raise PricingError(f"第 {n} 行数量格式有歧义")
     value = float(raw)
