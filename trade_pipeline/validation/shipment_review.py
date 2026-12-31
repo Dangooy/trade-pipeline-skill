@@ -93,6 +93,44 @@ def _money(d):
     return d.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 
+def _receipts(records, docs, issues):
+    """Compare only the explicitly evidenced subset. Never infer delivery from an invoice."""
+    if not isinstance(records, list) or not records:
+        raise ValueError("收货复核需提供明细")
+    seen = set()
+    for row in records:
+        sku = _text(row, "sku")
+        ref = _text(row, "ref")
+        if sku in seen or sku not in docs["ci"] or sku not in docs["pi"]:
+            raise ValueError("验收行键重复或无法对应 PI 和 CI")
+        seen.add(sku)
+        ordered = docs["pi"][sku]["qty"]
+        billed = docs["ci"][sku]["qty"]
+        received = _count(row.get("received"))
+        pending = _count(row.get("pending"))
+        short = _count(row.get("short"))
+        if received + short != billed or billed + pending != ordered:
+            issues.append(
+                dict(
+                    kind="receipt_split",
+                    sku=sku,
+                    ref=ref,
+                    ordered=str(ordered),
+                    billed=str(billed),
+                    received=str(received),
+                    proposed_pending=str(pending),
+                    proposed_short=str(short),
+                    excess_vs_order=str(received + short + pending - ordered),
+                )
+            )
+
+
+def _count(value):
+    if value == 0 and not isinstance(value, bool):
+        return Decimal(0)
+    return _value(value, integral=True)
+
+
 def review(data):
     """Compare stage-specific records without netting substitutions or presenting a release."""
     issues = []
@@ -121,7 +159,12 @@ def review(data):
                             sources=[a[sku]["refs"], b[sku]["refs"]],
                         )
                     )
+    if "receipts" in data:
+        if unit != "pcs":
+            raise ValueError("验收拆分目前只核对件数")
+        _receipts(data["receipts"], docs, issues)
     return dict(
+        receipt_rows=len(data.get("receipts", [])),
         review_only=True,
         order=order,
         unit=unit,

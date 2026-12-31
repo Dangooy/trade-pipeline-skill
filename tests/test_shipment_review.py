@@ -136,3 +136,21 @@ def test_duplicate_key_rejected(monkeypatch, tmp_path):
     with pytest.raises(SystemExit) as error:
         main()
     assert error.value.code == 2
+
+
+def test_holdback_must_exclude_receiving_shortage(case):
+    case["pi"]["lines"][0].update(qty=350, amount=35)
+    case["pi"].update(qty=450, total=45)
+    case["receipts"] = [dict(sku="A", ref="intake!E3", received=280, short=20, pending=50)]
+    assert [r["kind"] for r in review(case)["issues"]] == ["pi_ci_qty"]
+    case["receipts"][0].update(pending=70)
+    error = review(case)["issues"][-1]
+    assert error["kind"] == "receipt_split" and error["excess_vs_order"] == "20"
+
+
+def test_partial_receipt_unknown_is_not_zero(case):
+    case["receipts"] = [dict(sku="B", ref="intake!E5", received=100, short=0, pending=0)]
+    assert not review(case)["issues"]
+    case["receipts"][0].pop("short")
+    with pytest.raises(ValueError):
+        review(case)
