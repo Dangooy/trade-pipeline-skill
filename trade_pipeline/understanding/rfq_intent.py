@@ -1,0 +1,81 @@
+"""Keep the task's selected quantity header independent of the proposed mapping."""
+
+import re
+import unicodedata
+
+from ..models.amounts import PricingError
+
+_ROLE = re.compile(
+    r"\b(?:prev(?:ious)?|last|prior|historical|stock|inventory|shipped|delivered|"
+    r"balance|remaining|forecast|sample|annual|yearly|monthly|batch|sales|sold)\b"
+    r"|上次|上期|上年|历史|库存|已发|已交|剩余|预测|样品|年度|年需求|首批|第一批|销量|月需求"
+    r"|остаток|прошл|отгруж|продаж",
+    re.I,
+)
+_CANDIDATE = re.compile(
+    r"\b(?:qty|qtt|quantit(?:y|ies)|ordered|pieces?|pcs?|pairs?|kgs?|tons?)\b"
+    r"|кол-во|количество|数量|订货数|订购量|件数|需求量|采购量|公斤数|总量",
+    re.I,
+)
+_AUX = re.compile(
+    r"\b(?:cny|usd|eur|rmb)\s*(?:/\s*)?1000\b|千支价|[/]\s*(?:1000|mpcs)|\b(?:box|boxes|pack\w*|cartons?|moq|minimum|price|cost|"
+    r"per|amount|weight)\b|单重|每箱|每包|箱数|千只|单价|金额|最低起订|包装|千件|起订量|цена",
+    re.I,
+)
+
+
+def normalized(value):
+    return " ".join(unicodedata.normalize("NFKC", str(value)).casefold().split())
+
+
+def secondary(label):
+    return bool(_ROLE.search(normalized(label).replace("_", " ")))
+
+
+def check_headers(ws, blocks, expected_header, read, unit_of):
+    """Look at sibling columns even when the proposed unit is correct."""
+    if expected_header is not None and (
+        not isinstance(expected_header, str) or not normalized(expected_header)
+    ):
+        raise PricingError("任务表头不能为空")
+    checked = set()
+    evidence = []
+    for b in blocks:
+        h = b.get("header")
+        if b.get("op") == "parts" or b.get("quantity") == b.get("description"):
+            if expected_header is not None:
+                raise PricingError("单格明细无法核对独立指定的数量表头")
+            continue
+        if type(h) is not int or not 1 <= h <= ws.max_row:
+            raise PricingError("需提供有效的数量表头行")
+        k = h, b["quantity"], b["unit"]
+        if k in checked:
+            continue
+        checked.add(k)
+        coord = b["quantity"] + str(h)
+        title = normalized(read(ws, coord))
+        others = []
+        for c in ws[h]:
+            if c.value is None or c.coordinate == coord:
+                continue
+            text = normalized(c.value)
+            if text == title:
+                raise PricingError("数量栏同名，须核对本次有效列")
+            if _AUX.search(text) or not (_CANDIDATE.search(text) or secondary(text)):
+                continue
+            if unit_of(text) in (None, b["unit"]):
+                others.append(c.coordinate)
+        if expected_header is not None:
+            if title != normalized(expected_header):
+                raise PricingError(f"{coord} 与任务指定的数量表头不符")
+        elif others or secondary(title):
+            raise PricingError(f"请独立指定本次数量表头，复核 {', '.join([coord, *others])}")
+        evidence.append(
+            dict(
+                cell=coord,
+                header=title,
+                alternatives=others,
+                task_header_checked=expected_header is not None,
+            )
+        )
+    return evidence

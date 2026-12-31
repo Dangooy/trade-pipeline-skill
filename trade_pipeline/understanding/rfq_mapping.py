@@ -123,7 +123,7 @@ def _extract(ws, block, n):
     return result
 
 
-def execute(path, plan_file, *, expected_unit=None):
+def execute(path, plan_file, *, expected_unit=None, expected_header=None):
     """Only a verified preview can leave this function, never an OrderModel."""
     from .rfq_verify import verify, check_requested_unit
 
@@ -168,6 +168,8 @@ def execute(path, plan_file, *, expected_unit=None):
             raise PricingError("请核对隐藏表或过大工作表")
         items = []
         last = 0
+        failed_parts = []
+        text_rows = 0
         limit = ws.max_row
         for b in blocks:
             require(isinstance(b, dict), "无效映射")
@@ -186,8 +188,14 @@ def execute(path, plan_file, *, expected_unit=None):
                     require(col <= ws.max_column, "片段列越界")
                     for n in _rows(b, limit):
                         require(n > last, "片段行次序或覆盖冲突")
-                        text = _text(ws.cell(n, col))
-                        items.extend(parts(text, n, b))
+                        text_rows += 1
+                        try:
+                            text = _text(ws.cell(n, col))
+                            parsed = list(parts(text, n, b))
+                        except PricingError as exc:
+                            failed_parts.append((b["column"] + str(n), str(exc)))
+                        else:
+                            items.extend(parsed)
                         last = n
                     continue
                 require(
@@ -239,4 +247,81 @@ def execute(path, plan_file, *, expected_unit=None):
                 last = n
     finally:
         book.close()
-    return check_requested_unit(verify(data, plan, items), expected_unit)
+    if failed_parts:
+        details = "，".join(f"{cell} {msg}" for cell, msg in failed_parts[:12])
+        raise PricingError(
+            f"单格文本 {text_rows} 行，{len(failed_parts)} 行待核对。{details}。未放行整单"
+        )
+    return check_requested_unit(
+        verify(data, plan, items, expected_header=expected_header), expected_unit
+    )
+
+
+def window(path, selection):
+    """Return one bounded source window, never calculate formulas or follow links."""
+    from openpyxl.utils import range_boundaries, get_column_letter
+
+    match = re.fullmatch(
+        r"([1-9][0-9]{0,3})!([A-Z]{1,3}[1-9][0-9]{0,3}:[A-Z]{1,3}[1-9][0-9]{0,3})", selection
+    )
+    require(match, "范围须为工作表序号和矩形，例如 1!A13:X52")
+    index = int(match[1])
+    left, top, right, bottom = range_boundaries(match[2])
+    require(
+        left <= right <= 256
+        and top <= bottom <= MAX_ROWS
+        and (bottom - top + 1) * (right - left + 1) <= 1000,
+        "窗口超出行列边界或超过 1000 个单元格",
+    )
+    data, digest = snapshot(path)
+    book = load_workbook(BytesIO(data), data_only=False, keep_links=False)
+    try:
+        require(index <= len(book.worksheets), "工作表序号不存在")
+        ws = book.worksheets[index - 1]
+        require(top <= ws.max_row and left <= ws.max_column, "所选区域在工作表之外")
+        right, bottom = min(right, ws.max_column), min(bottom, ws.max_row)
+        hidden_columns = set()
+        for dim in ws.column_dimensions.values():
+            if dim.hidden:
+                dim.reindex()
+                hidden_columns.update(
+                    get_column_letter(k) for k in range(max(left, dim.min), min(right, dim.max) + 1)
+                )
+        hidden_rows = [k for k, d in ws.row_dimensions.items() if d.hidden and top <= k <= bottom]
+        cells = {}
+        formulas = []
+        truncated = []
+        for row in ws.iter_rows(min_col=left, max_col=right, min_row=top, max_row=bottom):
+            for cell in row:
+                if cell.value is None:
+                    continue
+                if cell.data_type == "f":
+                    formulas.append(cell.coordinate)
+                text = str(cell.value)
+                cells[cell.coordinate] = text[:240]
+                if len(text) > 240:
+                    truncated.append(cell.coordinate)
+        return dict(
+            sha256=digest,
+            sheet=ws.title,
+            state=ws.sheet_state,
+            rows=ws.max_row,
+            columns=ws.max_column,
+            window=f"{get_column_letter(left)}{top}:{get_column_letter(right)}{bottom}",
+            hidden_rows=sorted(hidden_rows),
+            hidden_columns=sorted(hidden_columns),
+            merges=sorted(
+                str(m)
+                for m in ws.merged_cells.ranges
+                if m.min_col <= right
+                and m.max_col >= left
+                and m.min_row <= bottom
+                and m.max_row >= top
+            ),
+            cells=cells,
+            formulas=formulas,
+            truncated=truncated,
+            notice="仅用于查看原表。公式未计算，截断文本须回看原件。",
+        )
+    finally:
+        book.close()

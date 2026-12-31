@@ -146,7 +146,7 @@ def check_weight(ws, b, items, read):
     require(
         any(
             str(c.value).strip().casefold() in ("合计", "总计", "total")
-            and not ws.column_dimensions[c.column_letter].hidden
+            and read(ws, c.coordinate).casefold() in ("合计", "总计", "total")
             for c in ws[hi + 1]
             if c.value is not None
         ),
@@ -214,6 +214,7 @@ def group_evidence(ws, block, read):
     require(not lines.intersection(labels), "分组与明细重叠")
     result = {}
     next_line = None
+    unresolved = []
     for n in reversed(labels):
         if n + 1 in lines:
             next_line = n + 1
@@ -228,7 +229,7 @@ def group_evidence(ws, block, read):
             require(
                 col != qty
                 and read(ws, col + str(h)).casefold() in {"code", "item code", "物料号", "货号"}
-                and re.fullmatch(r"[\w.-]+", read(ws, cell.coordinate)),
+                and re.fullmatch(r"(?:[\w.-]+|\[[\w.-]+\])", read(ws, cell.coordinate)),
                 f"第 {n} 行含非编码数据，不得作为组标题",
             )
         normalized = " ".join(label.upper().replace("М", "M").split())
@@ -243,20 +244,21 @@ def group_evidence(ws, block, read):
                 if normalized.split()[0] in ("DIN", "ISO", "ГОСТ")
                 else "(?:DIN|ISO|ГОСТ)"
             )
-            require(
-                re.search(prefix + r"\s*" + re.escape(match[1]) + r"(?![\d-])", sample),
-                f"第 {n} 行标准号无明细佐证",
-            )
+            if not re.search(prefix + r"\s*" + re.escape(match[1]) + r"(?![\d-])", sample):
+                unresolved.append((desc + str(n), "标准号无明细佐证"))
         elif size:
             require(re.search(r"M ?" + size[1] + r"(?![\d.,])", sample), f"第 {n} 行尺寸无明细佐证")
         elif normalized.startswith("GR "):
             grade = normalized[3:]
             require(
                 re.fullmatch(r"\d{1,2}", grade)
-                and re.search(r"(?<!\d)" + grade + r"(?!\d)", sample),
+                and re.search(r"(?<![\w.,])" + grade + r"(?![\w.,])", sample),
                 f"第 {n} 行等级待核对",
             )
         else:
-            raise PricingError(f"第 {n} 行无法确认是组标题")
+            unresolved.append((desc + str(n), "无法确认是组标题"))
         result[n] = dict(cell=desc + str(n), label=label, first_detail=next_line)
+    if unresolved:
+        summary = "，".join(f"{cell} {reason}" for cell, reason in reversed(unresolved))
+        raise PricingError(f"分组待核对，{summary}。未放行整单")
     return result

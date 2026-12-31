@@ -16,6 +16,7 @@ from ..extractors.base import ExtractedDocument
 from ..models.amounts import PricingError, parse_price_unit, pricing_weight_header
 from .cache import UnderstandingCache
 from .inquiry_review import preview
+from .rfq_intent import secondary
 
 # RFQ Canonical 版本号，变更时 L2 缓存自动失效
 PROMPT_VERSION = "v1.1"
@@ -225,6 +226,8 @@ def _parse_standard_rules(rows: list[list[str]], doc: ExtractedDocument) -> dict
     barcode_idx = col_map.get("barcode")
     spec_idx = col_map.get("spec")
     qty_idx = col_map["quantity"]
+    if secondary(headers[qty_idx]):
+        raise PricingError("数量栏可能为历史、分批或参考量，请确认本次数量表头")
     uom_idx = col_map.get("uom")
     weight_idx = col_map.get("weight_kg")
     kg_idx = col_map.get("kg_mpcs")

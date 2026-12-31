@@ -8,6 +8,7 @@ from openpyxl import load_workbook
 from openpyxl.utils import column_index_from_string
 
 from ..models.amounts import PricingError
+from .rfq_intent import check_headers
 from .rfq_parts import check_parts, check_weight, group_evidence, require
 from ..extractors.excel_extractor import MAX_ROWS
 
@@ -34,6 +35,11 @@ def _value(ws, ref):
         cell.data_type in ("f", "e", "b")
         or cell.value is None
         or ws.row_dimensions[cell.row].hidden
+        or any(
+            dim.hidden and dim.min <= cell.column <= dim.max
+            for dim in ws.column_dimensions.values()
+            if dim.min and dim.max
+        )
         or ws.column_dimensions[cell.column_letter].hidden
     ):
         raise PricingError(f"{ref} 的证据缺失、隐藏或为公式")
@@ -235,10 +241,11 @@ def _reserved_tail(ws, blocks, seen):
     return set()
 
 
-def verify(data, plan, items):
+def verify(data, plan, items, *, expected_header=None):
     book = load_workbook(BytesIO(data), data_only=False)
     try:
         ws = book[plan["sheet"]]
+        evidence = check_headers(ws, plan["blocks"], expected_header, _value, _unit)
         seen = set()
         headers = {}
         cursor = 0
@@ -334,6 +341,7 @@ def verify(data, plan, items):
             skipped_rows=ignored,
             reserved_and_total_rows=sorted(reserved),
             group_evidence=[groups[n] for n in sorted(groups)],
+            quantity_headers=evidence,
             verified_weight_totals=sorted(totals),
             items=items,
         )

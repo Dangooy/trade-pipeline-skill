@@ -1032,8 +1032,10 @@ def _stage_price_update(
 def main():
     parser = argparse.ArgumentParser(description="trade_pipeline MVP")
     mode = parser.add_mutually_exclusive_group()
+    parser.add_argument("--expected-header", help="任务独立指定的数量表头，仅用于映射核对")
     parser.add_argument("--expected-unit", choices=("pcs", "kgs", "pairs", "tons"),
                         help="核对任务独立指定的明细单位，冲突或推断时暂停")
+    mode.add_argument("--rfq-window", help="查看工作表指定区域，例如 1!A13:X52")
     mode.add_argument("--rfq-outline", action="store_true", help="查看本地表头样本与文件摘要")
     mode.add_argument("--rfq-plan", help="按宿主提出的本地 JSON 映射核对，只能用于预览")
     parser.add_argument("--review-rfq", action="store_true",
@@ -1064,19 +1066,26 @@ def main():
                         help="完全跳过生成前检查（兼容旧流程）")
     args = parser.parse_args()
 
-    if args.expected_unit is not None and (not args.review_rfq or args.rfq_outline):
+    if args.expected_header is not None and not args.rfq_plan:
+        parser.error("--expected-header 必须配合 --rfq-plan 对照原表")
+    if args.expected_unit is not None and (not args.review_rfq or args.rfq_outline or args.rfq_window is not None):
         parser.error("--expected-unit 只适用于询价明细核对")
-    if (args.rfq_outline or args.rfq_plan is not None) and not args.review_rfq:
+    if (args.rfq_outline or args.rfq_window is not None or args.rfq_plan is not None) and not args.review_rfq:
         parser.error("映射仅适用于 --review-rfq")
     if args.review_rfq:
         if not args.input or any(value for key, value in vars(args).items()
-                                 if key not in {"input", "review_rfq", "rfq_plan", "rfq_outline", "expected_unit"}):
+                                 if key not in {"input", "review_rfq", "rfq_plan", "rfq_outline", "expected_unit", "expected_header", "rfq_window"}):
             parser.error("--review-rfq 仅与 --input 配合使用")
         try:
+            if args.rfq_window is not None:
+                from trade_pipeline.understanding.rfq_mapping import window
+                print(json.dumps(window(args.input, args.rfq_window), ensure_ascii=False))
+                return
             if args.rfq_outline or args.rfq_plan is not None:
                 from trade_pipeline.understanding.rfq_mapping import execute, outline
                 preview = outline(args.input) if args.rfq_outline else execute(
-                    args.input, args.rfq_plan, expected_unit=args.expected_unit
+                    args.input, args.rfq_plan, expected_unit=args.expected_unit,
+                    expected_header=args.expected_header
                 )
                 print(json.dumps(preview, ensure_ascii=False))
                 return
