@@ -278,55 +278,89 @@ def _parse_standard_rules(rows: list[list[str]], doc: ExtractedDocument) -> dict
     }
 
 
+def _washer_header(rows: list[list[str]]) -> tuple[int, int, int]:
+    """Locate the unique Size + explicit metric-ton quantity, never a column offset."""
+    matches = []
+    for index, row in enumerate(rows):
+        labels = [" ".join(value.lower().split()) for value in row]
+        if "size" not in labels:
+            continue
+        quantities = [i for i, label in enumerate(labels)
+                      if re.match(r"^(?:qty|quantity|total quantity)\b", label)]
+        if not quantities:
+            continue
+        if labels.count("size") != 1 or len(quantities) != 1 or matches:
+            raise PricingError(f"第 {index + 1} 行规格、数量列或表头重复，请核对")
+        qty = quantities[0]
+        if not re.fullmatch(
+            r"(?:total quantity|quantity|qty)\s*(?:tons?|mt|t|\(\s*(?:tons?|mt|t)\s*\))",
+            labels[qty],
+        ) or any(re.fullmatch(r"uom|unit|qty unit|quantity unit|单位|计量单位", h)
+                 for h in labels):
+            raise PricingError(f"第 {index + 1} 行须明确唯一的吨数列（Qty tons），请核对单位")
+        price_col, basis = _price_column(row)
+        if price_col is not None and (basis is None or basis.label != "USD/TON"):
+            raise PricingError(f"第 {index + 1} 行计价依据与垫圈模板 USD/TON 不符，请核对")
+        matches.append((index, labels.index("size"), qty))
+    if not matches:
+        raise PricingError("垫圈询价单缺少 Size 和 Qty tons 表头，请核对")
+    return matches[0]
+
+
 def _parse_washers_rules(rows: list[list[str]], doc: ExtractedDocument) -> dict:
-    """washers_mar 格式规则解析"""
+    """Parse grouped washer inquiries. Reject partial orders before assembly."""
     items = []
     current_din = ""
-
-    for row in rows[2:]:  # skip header rows (row 1: title, row 2: column headers)
-        size = row[0].strip() if row else ""
-        qty_str = row[3].strip() if len(row) > 3 else ""
-
-        if not size:
+    header, size_col, qty_col = _washer_header(rows)
+    for number, row in enumerate(rows[header + 1:], header + 2):
+        size = row[size_col].strip() if size_col < len(row) else ""
+        raw = row[qty_col].strip() if qty_col < len(row) else ""
+        populated = [cell.strip() for cell in row if cell.strip()]
+        if not populated:
             continue
 
-        qty_tons = _to_float(qty_str)
-
-        # DIN 标准标题行
-        if re.match(r"DIN\w*", size, re.IGNORECASE) and not qty_tons:
-            current_din = size
+        # A merged DIN group title can stay in column A after Size moves.
+        if len(populated) == 1 and re.match(r"^DIN\s*\d", populated[0], re.I):
+            current_din = populated[0]
             continue
+        if size.lower() in {"total", "grand total", "subtotal", "合计"}:
+            continue
+        if not current_din or not re.match(r"^M\d", size, re.I):
+            raise PricingError(f"第 {number} 行缺少 DIN 分组或有效规格，请核对")
+        if not re.fullmatch(r"\d+(?:\.\d+|,\d{1,2})?", raw):
+            raise PricingError(f"第 {number} 行吨数缺失、无效或分隔符有歧义，请核对")
+        qty_tons = float(raw.replace(",", "."))
+        if not math.isfinite(qty_tons) or qty_tons <= 0:
+            raise PricingError(f"第 {number} 行吨数必须为正数，请核对")
 
-        # 数据行
-        if re.match(r"M\d+", size) and qty_tons:
-            if "125" in current_din.upper():
-                desc = f"FLAT WASHER, DIN 125-1A, {size} ZP"
-                standard = "DIN 125"
-            elif "9021" in current_din.upper():
-                desc = f"FLAT WASHER, DIN 9021, {size} ZP"
-                standard = "DIN 9021"
-            elif "127" in current_din.upper():
-                desc = f"SPRING LOCK WASHER, DIN 127, {size} ZP"
-                standard = "DIN 127"
-            else:
-                din_num = re.sub(r"[A-Za-z\s]", "", current_din.split()[0]) if current_din else ""
-                desc = f"FLAT WASHER, DIN {din_num}, {size} ZP"
-                standard = f"DIN {din_num}"
-
-            items.append({
-                "description_raw": f"{size} — {current_din}",
-                "description": desc,
-                "standard": standard,
-                "part_no": None,
-                "barcode": None,
-                "quantity": qty_tons,
-                "unit": "tons",
-                "kg_mpcs": None,
-                "qty_box": None,
-                "din_group": current_din,
-                "size": size,
-            })
-
+        din_num = re.match(r"^DIN\s*(\d+)", current_din, re.I)[1]
+        if din_num == "125":
+            desc = f"FLAT WASHER, DIN 125-1A, {size} ZP"
+            standard = "DIN 125"
+        elif din_num == "9021":
+            desc = f"FLAT WASHER, DIN 9021, {size} ZP"
+            standard = "DIN 9021"
+        elif din_num == "127":
+            desc = f"SPRING LOCK WASHER, DIN 127, {size} ZP"
+            standard = "DIN 127"
+        else:
+            desc = f"FLAT WASHER, DIN {din_num}, {size} ZP"
+            standard = f"DIN {din_num}"
+        items.append({
+            "description_raw": f"{size} — {current_din}",
+            "description": desc,
+            "standard": standard,
+            "part_no": None,
+            "barcode": None,
+            "quantity": qty_tons,
+            "unit": "tons",
+            "kg_mpcs": None,
+            "qty_box": None,
+            "din_group": current_din,
+            "size": size,
+        })
+    if not items:
+        raise PricingError("垫圈询价单没有有效明细，请核对")
     return {
         "buyer_name_en": None,
         "buyer_name_ru": None,
