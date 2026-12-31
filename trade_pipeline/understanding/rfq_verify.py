@@ -1,0 +1,222 @@
+"""Second pass over source cells, independent of the mapping executor and parser."""
+
+from decimal import Decimal
+from io import BytesIO
+import re
+
+from openpyxl import load_workbook
+from openpyxl.utils import column_index_from_string
+
+from ..models.amounts import PricingError
+from ..extractors.excel_extractor import MAX_ROWS
+
+
+_UNITS = {
+    "pcs": r"pcs?|pieces?|шт|件|个|片|支|只|unidades?",
+    "kgs": r"kgs?|кг|公斤|千克",
+    "tons": r"tons?|mt|吨",
+    "pairs": r"pairs?|对|пар",
+}
+_BAD = r"price|amount|单耗|每套|单价|kg/1000|千只|weight|每盒|总价|金额|minimum|合计金额|gross|net weight|kg/mpcs|per box|box qty|box pcs|minimum|moq|цена|单价|金额|单重|包装|每箱|起订|箱数|千件|千对|箱入|千支"
+
+
+def _value(ws, ref):
+    if not isinstance(ref, str) or not re.fullmatch(r"[A-Z]{1,3}[1-9]\d{0,3}", ref):
+        raise PricingError("非法证据坐标")
+    if (
+        int(re.search(r"[0-9]+", ref)[0]) > MAX_ROWS
+        or column_index_from_string(ref.rstrip("0123456789")) > 256
+    ):
+        raise PricingError("证据超出工作表")
+    cell = ws[ref]
+    if (
+        cell.data_type in ("f", "e", "b")
+        or cell.value is None
+        or ws.row_dimensions[cell.row].hidden
+        or ws.column_dimensions[cell.column_letter].hidden
+    ):
+        raise PricingError(f"{ref} 的证据缺失、隐藏或为公式")
+    return str(cell.value).strip()
+
+
+def _unit(text):
+    found = [
+        k
+        for k, pat in _UNITS.items()
+        if re.search(rf"(?<![a-zа-я])(?:{pat})(?![a-zа-я])", text, re.I)
+    ]
+    if len(found) > 1:
+        raise PricingError("同一栏包含多个单位，须核对件、对和重量")
+    return found[0] if found else None
+
+
+def _check(ws, b, n, item, headers):
+    q = b["quantity"] + str(n)
+    d = b["description"] + str(n)
+    raw = _value(ws, q)
+    desc = _value(ws, d)
+    unit = b["unit"]
+    if (
+        item["source_row"] != n
+        or item["quantity_cell"] != q
+        or item["description_cell"] != d
+        or item["unit"] != unit
+    ):
+        raise PricingError("输出位置或单位与映射不一致")
+    if "context" in b and _value(ws, b["context"]) != item.get("group"):
+        raise PricingError("分组信息不一致")
+    if not re.search(r"[^\d\s.,+-]", desc):
+        raise PricingError(f"{d} 缺少可辨认的商品描述")
+    if q == d:
+        m = re.search(r"\s+([0-9]+)\s*(pcs?|pieces?|шт\.?|件)$", raw, re.I)
+        if (
+            not m
+            or _unit(m[2]) != unit
+            or _unit(raw[: m.start()])
+            or re.search(r"\d[.,]\d{3}$", raw[: m.start()])
+        ):
+            raise PricingError(f"{q} 不是单一明确的行末件数")
+        if re.search(r"(?:\d,\d+|(?<!\w)\d{1,3}\s+\d{3})\s*(?:pcs?|pieces?|шт\.?|件)$", raw, re.I):
+            raise PricingError(f"{q} 数字分隔不清")
+        desc, raw = raw[: m.start()].strip(), m[1]
+    else:
+        h = b.get("header")
+        if type(h) is not int or not 1 <= h < n:
+            raise PricingError("数量列必须引用上方表头")
+        if h not in headers:
+            headers[h] = tuple(ws[h])
+        title = " ".join(_value(ws, b["quantity"] + str(h)).lower().split())
+        if (
+            re.search(_BAD, title)
+            or re.search(
+                r"(?:^|\s)(?:cartons?|boxes|pallets?|packing|pack|box|minimum)(?:\s|$)", title
+            )
+            or not re.search(
+                r"qty|qtt|quantity|quantities|кол-во|数量|需求量|采购量|用量|总量|件数|总数|年需求|年用量|total|quantidade|pieces|pcs|количество|bedarf|menge",
+                title,
+            )
+        ):
+            raise PricingError(f"{q} 数量列依据不足")
+        evidence = _unit(title)
+        unit_headers = [
+            c.column_letter
+            for c in headers[h]
+            if str(c.value).strip().casefold()
+            in {
+                "unit",
+                "uom",
+                "单位",
+                "计量单位",
+                "数量单位",
+                "unit of measurement",
+                "unidade",
+                "ед. изм.",
+            }
+        ]
+        if unit_headers and unit_headers != [b.get("unit_column")]:
+            raise PricingError("必须映射唯一的计量单位列")
+        if "unit_column" in b:
+            if not re.fullmatch(r"[A-Z]{1,3}", b["unit_column"]):
+                raise PricingError("单位列无效")
+            if b["unit_column"] in (b["quantity"], b["description"]):
+                raise PricingError("单位列不能复用商品或数量列")
+            line_unit = _unit(_value(ws, b["unit_column"] + str(n)))
+            if line_unit != unit:
+                raise PricingError(f"{q} 行单位冲突")
+            evidence = evidence or line_unit
+        if evidence != unit:
+            if (
+                evidence
+                or unit != "pcs"
+                or "multiply" not in b
+                or h < 2
+                or not any(str(c.value).strip().casefold() == "kits" for c in ws[h - 1])
+            ):
+                raise PricingError(f"{q} 未找到一致的单位依据")
+            item["unit_inferred"] = True
+        siblings = [" ".join(str(c.value or "").lower().split()) for c in headers[h]]
+        if siblings.count(title) > 1:
+            raise PricingError("数量栏同名，须核对本次有效列")
+        if {"box pcs", "box qty"} <= set(siblings):
+            if b.get("multiply") != [
+                ws.cell(h, siblings.index(s) + 1).column_letter for s in ("box pcs", "box qty")
+            ]:
+                raise PricingError("须用每箱件数和箱数交叉核对")
+    if not desc or item["description_raw"] != desc or not re.fullmatch(r"\d+(?:\.\d+)?", raw):
+        raise PricingError(f"{q} 商品或数量与原表不符")
+    value = Decimal(raw)
+    if (
+        value <= 0
+        or value != Decimal(str(item["quantity"]))
+        or (
+            unit in {"pcs", "pairs"}
+            and (value != value.to_integral_value() or re.fullmatch(r"\d+\.\d{3}", raw))
+        )
+    ):
+        raise PricingError(f"{q} 数量精度或分隔符待确认")
+    if "multiply" in b:
+        refs = b["multiply"]
+        if not isinstance(refs, list) or len(refs) != 2:
+            raise PricingError("乘积核对应有两个因子")
+        coords = [r + str(n) if re.fullmatch(r"[A-Z]{1,3}", r) else r for r in refs]
+        if len({q, *coords}) != 3:
+            raise PricingError("乘积必须有独立来源")
+        factors = [_value(ws, r) for r in coords]
+        if (
+            not all(re.fullmatch(r"[1-9]\d*", f) for f in factors)
+            or Decimal(factors[0]) * Decimal(factors[1]) != value
+        ):
+            raise PricingError(f"{q} 与乘积不符")
+        item["verified_factors"] = coords
+
+
+def verify(data, plan, items):
+    book = load_workbook(BytesIO(data), data_only=False)
+    try:
+        ws = book[plan["sheet"]]
+        seen = set()
+        headers = {}
+        for b in plan["blocks"]:
+            for start, end in b["rows"]:
+                for n in range(start, end + 1):
+                    if n in seen or len(seen) >= len(items):
+                        raise PricingError("重复或缺失明细")
+                    _check(ws, b, n, items[len(seen)], headers)
+                    seen.add(n)
+        if not seen or len(seen) != len(items):
+            raise PricingError("输出条数不一致")
+        ignored = []
+        for row in ws.iter_rows():
+            n = row[0].row
+            if n in seen:
+                continue
+            cells = [c for c in row if c.value is not None]
+            if not cells:
+                continue
+            ignored.append(n)
+            for c in cells:
+                if re.fullmatch(
+                    r"(?:FOB\s+)?(?:unit\s+)?price\s*/\s*1000\s*pcs", str(c.value).strip(), re.I
+                ):
+                    continue
+                if (
+                    c.data_type in {"n", "f"}
+                    or re.fullmatch(r"\s*[\d,. ]+\s*", str(c.value))
+                    or re.search(r"\d\s*(?:pcs?|pieces?|件|对|公斤|kg)\s*$", str(c.value), re.I)
+                ):
+                    if not any(
+                        b.get("header") == n and c.coordinate in b.get("multiply", [])
+                        for b in plan["blocks"]
+                    ):
+                        raise PricingError(f"未映射的可能数量 {c.coordinate}，请核对漏行")
+        return dict(
+            sheet=ws.title,
+            other_sheets=[s for s in book.sheetnames if s != ws.title],
+            status="仅预览，未生成单证",
+            review_only=True,
+            review="请核对未映射行、其他表、单位与商品语义",
+            skipped_rows=ignored,
+            items=items,
+        )
+    finally:
+        book.close()

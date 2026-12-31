@@ -150,6 +150,12 @@ def _compact(rows):
     ]
     if not lines:
         return None
+    if all(len(cells) == 1 for _, cells in lines):
+        values = [cells[0] for _, cells in lines]
+        if any(re.search(r"\d+[.,]\d{3}\s*(?:pcs|pairs)\b", v, re.I) for v in values):
+            raise PricingError("请确认千分位与小数点的含义，并核对订购单位是件还是对")
+        if any(re.search(r"\bMOQ\b|起订量", v, re.I) for v in values):
+            raise PricingError("起订量不是本次采购量，请补充各规格数量和单位")
     suffix = re.compile(r"(\d+)\s*(?:pieces?|pcs?|шт\.?|件)", re.I)
     if len(lines[0][1]) == 2 and suffix.fullmatch(lines[0][1][1]):
         items = []

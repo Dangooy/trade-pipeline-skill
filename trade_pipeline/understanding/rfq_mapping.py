@@ -1,0 +1,162 @@
+"""Execute a host agent's declarative workbook mapping. No model or code execution."""
+
+import hashlib
+import json
+import math
+import re
+from io import BytesIO
+from pathlib import Path
+
+from openpyxl import load_workbook
+from openpyxl.utils import column_index_from_string
+
+from ..extractors.excel_extractor import MAX_ROWS, _check_file_size
+from ..models.amounts import PricingError
+
+
+def snapshot(path):
+    source = Path(path)
+    _check_file_size(source)
+    data = source.read_bytes()
+    return data, hashlib.sha256(data).hexdigest()
+
+
+def outline(path):
+    """Bound output. The caller must inspect the rest before mapping."""
+    data, digest = snapshot(path)
+    book = load_workbook(BytesIO(data), read_only=True, data_only=False)
+    try:
+        sheets = []
+        for ws in book.worksheets[:20]:
+            rows = []
+            for row in ws.iter_rows(
+                max_row=min(ws.max_row or 12, 12), max_col=min(ws.max_column or 24, 24)
+            ):
+                rows.append({c.coordinate: str(c.value)[:96] for c in row if c.value is not None})
+            sheets.append(
+                dict(
+                    sheet=ws.title,
+                    state=ws.sheet_state,
+                    rows=ws.max_row,
+                    columns=ws.max_column,
+                    sample=rows,
+                )
+            )
+        return dict(
+            sha256=digest,
+            sheet_count=len(book.worksheets),
+            sheets=sheets,
+            notice="仅展示前 20 表、12 行、24 列的截断样本。请查看完整原表。",
+        )
+    finally:
+        book.close()
+
+
+def _unique(pairs):
+    if len(dict(pairs)) != len(pairs):
+        raise PricingError("映射键重复")
+    return dict(pairs)
+
+
+def _column(value):
+    if not isinstance(value, str) or not re.fullmatch("[A-Z]{1,3}", value):
+        raise PricingError("映射必须使用 Excel 列字母")
+    return column_index_from_string(value)
+
+
+def _rows(block, limit):
+    if not isinstance(block, dict) or "rows" not in block:
+        raise PricingError("缺少行区间")
+    if not isinstance(block["rows"], list) or not block["rows"]:
+        raise PricingError("行区间不能为空")
+    for pair in block["rows"]:
+        if not isinstance(pair, list) or len(pair) != 2 or any(type(i) is not int for i in pair):
+            raise PricingError("行区间使用两个整数")
+        start, end = pair
+        if not 1 <= start <= end <= limit:
+            raise PricingError("行区间超出工作表")
+        yield from range(start, end + 1)
+
+
+def _text(cell):
+    if cell.data_type in {"f", "e", "b"} or cell.value is None or not str(cell.value).strip():
+        raise PricingError(f"{cell.coordinate} 是公式、错误或缺失，请核对原值")
+    return str(cell.value).strip()
+
+
+def _extract(ws, block, n):
+    description = _column(block["description"])
+    quantity = _column(block["quantity"])
+    if max(description, quantity) > 256:
+        raise PricingError("缺少指定列")
+    desc = _text(ws.cell(n, description))
+    raw = _text(ws.cell(n, quantity))
+    if quantity == description:
+        match = re.fullmatch(r"(.+?)\s+(\d+)\s*(?:pcs?|pieces?|шт\.?|件)", raw, re.I)
+        if not match:
+            raise PricingError(f"第 {n} 行没有明确的行末件数，请核实数量、千分位和件/对")
+        desc, raw = match.groups()
+    if not re.fullmatch(r"\d+(?:\.\d+)?", raw):
+        raise PricingError(f"第 {n} 行数量格式有歧义")
+    value = float(raw)
+    if not math.isfinite(value) or value <= 0:
+        raise PricingError(f"第 {n} 行数量无效")
+    result = dict(
+        source_row=n,
+        description_raw=desc.strip(),
+        quantity=value,
+        unit=block["unit"],
+        description_cell=block["description"] + str(n),
+        quantity_cell=block["quantity"] + str(n),
+    )
+    if "context" in block:
+        result["group"] = _text(ws[block["context"]])
+    return result
+
+
+def execute(path, plan_file):
+    """Only a verified preview can leave this function, never an OrderModel."""
+    from .rfq_verify import verify
+
+    data, digest = snapshot(path)
+    if Path(plan_file).stat().st_size > 256000:
+        raise PricingError("映射过大")
+    plan = json.loads(Path(plan_file).read_text(encoding="utf-8-sig"), object_pairs_hook=_unique)
+    if (
+        not isinstance(plan, dict)
+        or set(plan) != {"sha256", "sheet", "blocks"}
+        or plan["sha256"] != digest
+    ):
+        raise PricingError("映射与源文件不符，请重新生成")
+    blocks = plan["blocks"]
+    if not isinstance(blocks, list) or not 1 <= len(blocks) <= 500:
+        raise PricingError("映射分组数量无效")
+    book = load_workbook(BytesIO(data), data_only=False)
+    try:
+        ws = book[plan["sheet"]]
+        if ws.sheet_state != "visible" or ws.max_row > MAX_ROWS or ws.max_column > 256:
+            raise PricingError("请核对隐藏表或过大工作表")
+        items = []
+        last = 0
+        limit = ws.max_row
+        for b in blocks:
+            required = {"rows", "description", "quantity", "unit"}
+            if not isinstance(b, dict) or not required <= set(b) <= required | {
+                "header",
+                "context",
+                "unit_column",
+                "multiply",
+            }:
+                raise PricingError("禁止额外字段、直接填值或可执行表达式")
+            if b["unit"] not in ("pcs", "kgs", "tons", "pairs"):
+                raise PricingError("未支持的数量单位")
+            if "context" in b and not re.fullmatch(r"[A-Z]{1,3}[1-9]\d{0,3}", b["context"]):
+                raise PricingError("分组来源必须是单个单元格")
+            for n in _rows(b, limit):
+                if n <= last:
+                    raise PricingError("明细重复或未按源表顺序排列")
+                items.append(_extract(ws, b, n))
+                last = n
+    finally:
+        book.close()
+    return verify(data, plan, items)
