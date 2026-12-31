@@ -113,7 +113,8 @@ def test_rust_parity(tmp_path, capsys):
     )
     end = time.perf_counter()
     assert output.stdout.splitlines() == expected
-    assert expected.count("1") == 10
+    # A length n admits n-1 nonempty two-part partitions for n >= 2.
+    assert expected.count("1") == sum(n - 1 for n in range(2, 5))
     with capsys.disabled():
         print(
             f"Span parity cases={len(cases)} python_inprocess_ms={(middle - start) * 1000:.2f} rust_cli_ms={(end - middle) * 1000:.2f}"
