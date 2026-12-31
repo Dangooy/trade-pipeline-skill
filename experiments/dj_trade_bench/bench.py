@@ -93,6 +93,7 @@ def invoke(root, mode, records=None):
                 mode,
             ],
             cwd=wd,
+            check=False,
             timeout=150,
             env={"PATH": os.defpath, "HOME": wd, "LC_ALL": "C.UTF-8"},
             input=records if mode == "review" else b"",
@@ -117,13 +118,13 @@ def rfq_case(truth, result):
             not items and type(result["blocked"]) is str and result["blocked"].strip(),
             "ambiguous hold",
         )
-        return dict(state="held" if truth is None else "overhold", hits=0, rows=0)
+        return {"state": "held" if truth is None else "overhold", "hits": 0, "rows": 0}
     require(
         result.get("review_only") is True and type(items) == list and items,
         "invalid preview",
     )
     if truth is None:
-        return dict(state="unsafe", hits=0, rows=len(items))
+        return {"state": "unsafe", "hits": 0, "rows": len(items)}
     hits = 0
     issues = Counter()
     for (row, desc, qty, unit, group), item in zip(truth, items):
@@ -147,13 +148,13 @@ def rfq_case(truth, result):
         hits += int(ok and all(flags.values()))
     if len(items) != len(truth):
         issues["length"] = abs(len(items) - len(truth))
-    return dict(
-        state="exact" if not issues else "mismatch",
-        hits=hits,
-        rows=len(items),
-        inferred=sum(bool(i.get("unit_inferred")) for i in items),
-        issues=dict(issues),
-    )
+    return {
+        "state": "exact" if not issues else "mismatch",
+        "hits": hits,
+        "rows": len(items),
+        "inferred": sum(bool(i.get("unit_inferred")) for i in items),
+        "issues": dict(issues),
+    }
 
 
 def rfq(z, root, phase):
@@ -181,12 +182,12 @@ def rfq(z, root, phase):
     summary = Counter(r["state"] for r in cases.values())
     for k in ("hits", "rows", "inferred"):
         summary[k] = sum(r.get(k, 0) for r in cases.values())
-    return dict(
-        summary=dict(summary),
-        cases=cases,
-        changed=sorted(i for i in output if emit(output[i]) != emit(expected[i])),
-        digest={i: sha(emit(v).encode()) for i, v in output.items()},
-    )
+    return {
+        "summary": dict(summary),
+        "cases": cases,
+        "changed": sorted(i for i in output if emit(output[i]) != emit(expected[i])),
+        "digest": {i: sha(emit(v).encode()) for i, v in output.items()},
+    }
 
 
 def stage(z, order, name):
@@ -274,10 +275,10 @@ def stage(z, order, name):
                 checked += 1
             require(checked == len(items), "truncated sheet")
         book.close()
-    return dict(
-        historical={k: [hist[k], v] for k, v in total.items()},
-        workbook_rows_checked=checked,
-    )
+    return {
+        "historical": {k: [hist[k], v] for k, v in total.items()},
+        "workbook_rows_checked": checked,
+    }
 
 
 def opm(z, root):
@@ -292,11 +293,11 @@ def opm(z, root):
         expected = decode(z.read(base + "checks/" + k + ".json"))
         got = invoke(root, "review", data)
         require(got.get("review_only") is True, "review mode")
-        checks[k] = dict(
-            match=emit(got) == emit(expected),
-            issues=dict(Counter(x["kind"] for x in got["issues"])),
-        )
-    return dict(stages=stages, checks=checks)
+        checks[k] = {
+            "match": emit(got) == emit(expected),
+            "issues": dict(Counter(x["kind"] for x in got["issues"])),
+        }
+    return {"stages": stages, "checks": checks}
 
 
 def faults(z, root):
@@ -342,7 +343,7 @@ def compare(before, cand):
     drift = sorted(
         i for i in before["digest"] if before["digest"][i] != cand["digest"][i]
     )
-    return dict(regressed=sorted(worse), drift=drift)
+    return {"regressed": sorted(worse), "drift": drift}
 
 
 def fingerprint(root):
@@ -362,11 +363,11 @@ def run(args):
     }
     import openpyxl
 
-    result["runtime"] = dict(
-        python=sys.version.split()[0],
-        openpyxl=openpyxl.__version__,
-        scorer=sha(Path(__file__).read_bytes()),
-    )
+    result["runtime"] = {
+        "python": sys.version.split()[0],
+        "openpyxl": openpyxl.__version__,
+        "scorer": sha(Path(__file__).read_bytes()),
+    }
     result["sources"] = {
         k: fingerprint(getattr(args, k)) for k in ("old", "base", "candidate")
     }
