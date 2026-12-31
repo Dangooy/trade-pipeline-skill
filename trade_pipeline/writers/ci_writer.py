@@ -9,7 +9,8 @@ writers/ci_writer.py — CI 商业发票生成器
   - 增加: 唛头列、装运地/目的地、信用证号、合约号
   - 增加: 页脚大写金额(SAY)、净重/毛重
 """
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import Decimal
+from ..models.currencies import currency_spec
 
 from openpyxl import Workbook
 from openpyxl.styles import Font, Alignment
@@ -95,26 +96,8 @@ def _num_to_words(n: int) -> str:
 
 
 def amount_to_words(amount: float, currency: str = "USD") -> str:
-    """Render a monetary amount as an English words string.
-
-    整数分运算杜绝浮点/边界失真（T2）：
-      - total_cents = Decimal half-up(|amount| * 100) 后用 divmod 拆整数位与分位，
-        cents 恒在 0..99（0.995 会正确进位到整数位，不再出现 "ONE HUNDRED CENTS"）。
-      - 负数统一前缀 MINUS（放在币种之后，如 "USD MINUS FIVE ..."），
-        分位由绝对值取得，不会丢失（-5.5 → 5 元 50 分）。
-    """
-    negative = amount < 0
-    total_cents = int((abs(Decimal(str(amount))) * 100).to_integral_value(rounding=ROUND_HALF_UP))
-    integer_part, cents = divmod(total_cents, 100)
-
-    words = f"{currency} "
-    if negative and total_cents > 0:
-        words += "MINUS "
-    words += _num_to_words(integer_part)
-    if cents > 0:
-        words += " AND " + _num_to_words(cents) + " CENTS"
-    words += " ONLY"
-    return words
+    """Spell the rounded invoice amount using the configured minor unit."""
+    return currency_spec(currency).words(amount, _num_to_words)
 
 
 class CIWriter(BaseWriter):
@@ -283,7 +266,7 @@ class CIWriter(BaseWriter):
         # ── 数据区 ──
         DATA_START = R
         prev_group = None
-        total_amount = Decimal("0.00")
+        total_amount = Decimal(0)
 
         for item in items:
             # 品类标题行
@@ -314,7 +297,7 @@ class CIWriter(BaseWriter):
 
             # P: unit price
             _sc(ws, R, 16, value=item.unit_price, font=_fnt(10), align=_aln("right"),
-                border=_brd(left="thin", right="thin"), num_fmt='#,##0.00########')
+                border=_brd(left="thin", right="thin"), num_fmt=basis.spec.price_format)
 
             # Q: amount formula — 统一金额规则见 models/amounts.py
             # 列：N=qty, O=weight, P=unit_price
@@ -328,7 +311,7 @@ class CIWriter(BaseWriter):
                 price_cell=f"{col_P}{R}",
             )
             _sc(ws, R, 17, value=formula, formula=True,
-                font=_fnt(10), align=_aln("right"), num_fmt='#,##0.00')
+                font=_fnt(10), align=_aln("right"), num_fmt=basis.spec.amount_format)
 
             # 累计金额（与公式同源，杜绝显示值与大写金额不一致）
             total_amount += item_amount(basis, item, weight)
@@ -356,7 +339,7 @@ class CIWriter(BaseWriter):
             border=_brd(left="thin", right="thin", top="thin", bottom="thin"))
         _sc(ws, R, 17, value=f"=SUM(Q{DATA_START}:Q{DATA_END})", formula=True,
             font=_fnt(12), align=_aln("right"),
-            border=_brd(left="thin", top="thin", bottom="thin"), num_fmt='#,##0.00')
+            border=_brd(left="thin", top="thin", bottom="thin"), num_fmt=basis.spec.amount_format)
         ws.row_dimensions[R].height = 18.6
         R += 1
 

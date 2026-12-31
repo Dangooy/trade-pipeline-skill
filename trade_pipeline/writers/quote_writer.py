@@ -221,7 +221,12 @@ class QuoteWriter(BaseWriter):
                     c.number_format = "#,##0"
                 elif col_i in (6, 7):
                     c.number_format = "#,##0.00"
+                if (col_i in (5, 7) and has_weight and getattr(getattr(model, "meta", None), "rfq_evidence", None)
+                        and isinstance(v, float) and not v.is_integer()):
+                    # Preserve fractional mass in mapped quotes, including tonnes.
+                    c.number_format = "General"
                 if col_i == 6:
+                    c.number_format = basis.spec.price_format
                     c.fill = _fill("FFFBE6")
                     c.border = Border(
                         bottom=_thin(),
@@ -233,7 +238,7 @@ class QuoteWriter(BaseWriter):
                 fc = ws.cell(row, 7, col7_formula)
                 fc.font = _fnt()
                 fc.border = Border(bottom=_thin())
-                fc.number_format = "#,##0.00"
+                fc.number_format = basis.spec.amount_format
 
             uuid_cell = ws.cell(row, uuid_col_idx, item.item_uuid)
             uuid_cell.font = Font(name=FONT_NAME, size=1, color="FFFFFF")

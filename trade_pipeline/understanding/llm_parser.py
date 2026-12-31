@@ -15,6 +15,8 @@ import re
 from ..extractors.base import ExtractedDocument
 from ..models.amounts import PricingError, parse_price_unit, pricing_weight_header
 from .cache import UnderstandingCache
+from .inquiry_review import preview
+from .rfq_intent import secondary
 
 # RFQ Canonical 版本号，变更时 L2 缓存自动失效
 PROMPT_VERSION = "v1.1"
@@ -50,9 +52,18 @@ def _parse_with_rules(doc: ExtractedDocument) -> dict:
     fmt = doc.meta.get("format", "standard")
     rows = doc.blocks[0].rows if doc.blocks else []
 
+    candidate = preview(rows, doc)
+    if candidate is not None:
+        return candidate
     if fmt == "washers_mar":
         return _parse_washers_rules(rows, doc)
-    return _parse_standard_rules(rows, doc)
+    result = _parse_standard_rules(rows, doc)
+    if not result["items"]:
+        raise PricingError("未识别到商品行，请核对工作表、表头和数量单位")
+    if any(not math.isfinite(item["quantity"]) or item["quantity"] <= 0
+           for item in result["items"]):
+        raise PricingError("商品数量缺失、非正数或无法识别，请核对原表")
+    return result
 
 
 def _find_header_row(rows: list[list[str]]) -> int:
@@ -82,18 +93,30 @@ def _map_header(header: str) -> str | None:
     h = header.strip().replace("\n", " ").lower()
     if pricing_weight_header(header):
         return "weight_kg"
-    if re.fullmatch(r"uom|qty unit|quantity unit|unit(?: of measure)?|pcs|计量单位|数量单位|单位", h):
+    if re.fullmatch(r"uom|qty unit|quantity unit|unit(?: of measure(?:ment)?)?|pcs|计量单位|数量单位|单位", h):
         return "uom"
+    if re.fullmatch(r"(?:qty|qtt|quantity)\s*/\s*(?:kg|kgs|pcs|tons?)", h):
+        return "quantity"
     if re.fullmatch(r"千件重(?:\s*[（(]kg[）)])?", h):
         return "kg_mpcs"
+    if h in {"每箱数量", "箱入数", "quantity in box", "qty per carton", "qty per box"}:
+        return "qty_box"
+    # Do not promote pack sizes, carton counts or minimums to order quantities.
+    if re.search(r"\b(?:pack(?:et|age|aging|ing|s)?|cartons?|box(?:es)?|moq|minimum)\b|包装|每包|每箱|起订|箱数",
+                 h.replace("_", " ")):
+        return None
+    if h in {"quantity", "ordered quantity"}:
+        return "quantity"
+    if h in {"name", "product", "product name", "item description"}:
+        return "description"
+    if h in {"序号", "no.", "no", "item", "item no.", "item no"}:
+        return "no"
     mapping = [
-        (["序号", "no.", "no", "item"], "no"),
         (["产品编码", "barcode", "part code", "code"], "barcode"),
         (["产品描述", "commodity description", "description", "品名"], "description"),
         (["规格"], "spec"),
         (["数量", "total quantity", "qty"], "quantity"),
         (["表面处理", "surface", "finish"], "finish"),
-        (["quantity in box", "每箱数量", "箱入数"], "qty_box"),
         (["报价", "单价", "unit price", "price"], "price"),
     ]
     for keywords, key in mapping:
@@ -130,6 +153,8 @@ def _price_column(headers):
     candidates = []
     for index, header in enumerate(headers):
         header = " ".join(header.split())
+        if re.fullmatch(r"(?:qty|qtt|quantity)\s*/\s*(?:kg|kgs|pcs|tons?)", header, re.I):
+            continue  # Quantity/unit is not an ISO currency rate.
         named = re.fullmatch(
             r"(?:unit price|current price|price|本次单价|单价|报价)"
             r"(?:\s*[:：]?\s*([（(].*[）)]|[A-Z]{3}(?:\s*/.*|\s+PER\s+.*)?))?",
@@ -177,6 +202,8 @@ def _parse_standard_rules(rows: list[list[str]], doc: ExtractedDocument) -> dict
     col_map: dict[str, int] = {}
     for i, h in enumerate(headers):
         key = _map_header(h)
+        if key in {"quantity", "uom"} and key in col_map:
+            raise PricingError("发现重复数量或单位列，请核对")
         if key == "weight_kg" and key in col_map:
             raise PricingError("找到多个公斤计价重量列，请明确本单采用的重量")
         if key and key not in col_map:
@@ -189,10 +216,18 @@ def _parse_standard_rules(rows: list[list[str]], doc: ExtractedDocument) -> dict
 
     # 列索引
     no_idx = col_map.get("no")
-    desc_idx = col_map.get("description", 0)
+    if "quantity" not in col_map and any(
+        re.search(r"\b(?:packet|pack|package|packing)\b|每包|包装数量", h, re.I) for h in headers
+    ):
+        raise PricingError("包装量不能代替订购量，请确认采购数量与单位")
+    if "description" not in col_map or "quantity" not in col_map:
+        raise PricingError("未找到明确的商品和订购数量表头，请核对工作表")
+    desc_idx = col_map["description"]
     barcode_idx = col_map.get("barcode")
     spec_idx = col_map.get("spec")
-    qty_idx = col_map.get("quantity", 4)
+    qty_idx = col_map["quantity"]
+    if secondary(headers[qty_idx]):
+        raise PricingError("数量栏可能为历史、分批或参考量，请确认本次数量表头")
     uom_idx = col_map.get("uom")
     weight_idx = col_map.get("weight_kg")
     kg_idx = col_map.get("kg_mpcs")
@@ -204,14 +239,27 @@ def _parse_standard_rules(rows: list[list[str]], doc: ExtractedDocument) -> dict
     qbox_idx = col_map.get("qty_box")
     finish_idx = col_map.get("finish")
     has_weight = weight_idx is not None or kg_idx is not None
+    qty_headers = [h for h in headers if re.fullmatch(
+        r"(?:qty|qtt|quantity)\s*/\s*(?:kg|kgs|pcs|tons?)", h.strip(), re.I)]
+    if not qty_headers and re.match(r"^(?:qty|qtt|quantity|total quantity)\b", headers[qty_idx].strip(), re.I):
+        if not re.fullmatch(r"(?:qty|quantity|total quantity)(?:\s*\(pcs\))?",
+                            headers[qty_idx].strip(), re.I):
+            raise PricingError("请明确订购数量列的单位，不能默认按件")
+    explicit_unit = None
+    if qty_headers:
+        if len(qty_headers) != 1 or sum(_map_header(h) == "quantity" for h in headers) != 1:
+            raise PricingError("存在多个数量列或含义不明，请核对")
+        explicit_unit = qty_headers[0].split("/")[1].strip().lower()
 
     items = []
-    for row in rows[header_idx + 1:]:
+    for number, row in enumerate(rows[header_idx + 1:], header_idx+2):
         if not _is_data_row(row, no_idx):
             continue
 
         desc = row[desc_idx].strip() if desc_idx < len(row) else ""
         if not desc:
+            if qty_idx < len(row) and row[qty_idx].strip():
+                raise PricingError(f"第 {number} 行有数量但缺少商品")
             continue
 
         # 组合规格到描述
@@ -222,7 +270,16 @@ def _parse_standard_rules(rows: list[list[str]], doc: ExtractedDocument) -> dict
         barcode = row[barcode_idx].strip() if barcode_idx is not None and barcode_idx < len(row) else ""
         uom_raw = row[uom_idx].strip().lower() if uom_idx is not None and uom_idx < len(row) else "pcs"
         unit = "pcs" if uom_raw in ("pc", "pcs", "件", "只", "个") else uom_raw
+        if uom_idx is not None and not unit:
+            raise PricingError(f"第 {number} 行缺少计量单位")
+        if explicit_unit:
+            aliases = {"kgs": "kg", "кг": "kg", "tons": "ton"}
+            if uom_idx is not None and aliases.get(unit, unit) != aliases.get(explicit_unit, explicit_unit):
+                raise PricingError("数量列单位与商品行单位冲突，请核对")
+            unit = aliases.get(explicit_unit, explicit_unit)
         qty = _to_float(row[qty_idx]) if qty_idx < len(row) else 0
+        if explicit_unit and (not math.isfinite(qty) or qty <= 0 or (unit == "pcs" and not qty.is_integer())):
+            raise PricingError("数量无效，请核对")
         weight = _to_float(row[weight_idx]) if weight_idx is not None and weight_idx < len(row) else None
         kg = _to_float(row[kg_idx]) if unit == "pcs" and kg_idx is not None and kg_idx < len(row) else None
         qty_box = _to_int(row[qbox_idx]) if qbox_idx is not None and qbox_idx < len(row) else None
@@ -247,6 +304,7 @@ def _parse_standard_rules(rows: list[list[str]], doc: ExtractedDocument) -> dict
                 price = value
 
         item = {
+            "source_row": number,
             "description_raw": row[desc_idx].strip() if desc_idx < len(row) else "",
             "description": desc,
             "standard": standard,
@@ -266,6 +324,7 @@ def _parse_standard_rules(rows: list[list[str]], doc: ExtractedDocument) -> dict
         items.append(item)
 
     return {
+        **({"review_only": True, "review_reason": "请核对数量单位与计价依据"} if explicit_unit else {}),
         "buyer_name_en": buyer_name,
         "buyer_name_ru": None,
         "buyer_name_cn": None,
@@ -278,55 +337,106 @@ def _parse_standard_rules(rows: list[list[str]], doc: ExtractedDocument) -> dict
     }
 
 
+def _washer_header(rows: list[list[str]]) -> tuple[int, int, int]:
+    """Locate the unique Size + explicit metric-ton quantity, never a column offset."""
+    matches = []
+    for index, row in enumerate(rows):
+        labels = [" ".join(value.lower().split()) for value in row]
+        if "size" not in labels:
+            continue
+        quantities = [i for i, label in enumerate(labels)
+                      if re.match(r"^(?:qty|quantity|total quantity)\b", label)]
+        if not quantities:
+            continue
+        if labels.count("size") != 1 or len(quantities) != 1 or matches:
+            raise PricingError(f"第 {index + 1} 行规格、数量列或表头重复，请核对")
+        qty = quantities[0]
+        if not re.fullmatch(
+            r"(?:total quantity|quantity|qty)\s*,?\s*(?:tons?|mt|t|\(\s*(?:tons?|mt|t)\s*\))",
+            labels[qty],
+        ) or any(re.fullmatch(r"uom|unit|qty unit|quantity unit|单位|计量单位", h)
+                 for h in labels):
+            raise PricingError(f"第 {index + 1} 行须明确唯一的吨数列（Qty tons），请核对单位")
+        price_col, basis = _price_column(row)
+        if price_col is not None and (basis is None or basis.label != "USD/TON"):
+            raise PricingError(f"第 {index + 1} 行计价依据与垫圈模板 USD/TON 不符，请核对")
+        matches.append((index, labels.index("size"), qty))
+    if not matches:
+        raise PricingError("垫圈询价单缺少 Size 和 Qty tons 表头，请核对")
+    return matches[0]
+
+
 def _parse_washers_rules(rows: list[list[str]], doc: ExtractedDocument) -> dict:
-    """washers_mar 格式规则解析"""
+    """Parse grouped washer inquiries. Reject partial orders before assembly."""
     items = []
     current_din = ""
-
-    for row in rows[2:]:  # skip header rows (row 1: title, row 2: column headers)
-        size = row[0].strip() if row else ""
-        qty_str = row[3].strip() if len(row) > 3 else ""
-
-        if not size:
+    header, size_col, qty_col = _washer_header(rows)
+    skipped = []
+    summary = None
+    for number, row in enumerate(rows[header + 1:], header + 2):
+        size = row[size_col].strip() if size_col < len(row) else ""
+        raw = row[qty_col].strip() if qty_col < len(row) else ""
+        populated = [cell.strip() for cell in row if cell.strip()]
+        if not populated:
             continue
 
-        qty_tons = _to_float(qty_str)
-
-        # DIN 标准标题行
-        if re.match(r"DIN\w*", size, re.IGNORECASE) and not qty_tons:
+        if summary is not None:
+            raise PricingError("合计后仍有数据，请核对原表")
+        # A merged DIN group title can stay in column A after Size moves.
+        if len(populated) == 1 and re.match(r"^DIN\s*\d", populated[0], re.I):
+            current_din = populated[0]
+            continue
+        if re.match(r"^DIN\s*\d", size, re.I) and not raw and all(
+                not v.strip() or i == size_col or not rows[header][i].strip()
+                for i, v in enumerate(row)):
             current_din = size
             continue
+        if size.lower().rstrip(":：") in {"total", "grand total", "合计"} or (
+                not size and number == len(rows) and raw and items):
+            if not re.fullmatch(r"\d+(?:\.\d+|,\d{1,2})?", raw):
+                raise PricingError("吨数合计无效，请核对")
+            summary = float(raw.replace(",", "."))
+            continue
+        if current_din and re.match(r"^M\d", size, re.I) and len(populated) == 1 and not raw:
+            skipped.append(number)
+            continue
+        if not current_din or not re.match(r"^M\d", size, re.I):
+            raise PricingError(f"第 {number} 行缺少 DIN 分组或有效规格，请核对")
+        if not re.fullmatch(r"\d+(?:\.\d+|,\d{1,2})?", raw):
+            raise PricingError(f"第 {number} 行吨数缺失、无效或分隔符有歧义，请核对")
+        qty_tons = float(raw.replace(",", "."))
+        if not math.isfinite(qty_tons) or qty_tons <= 0:
+            raise PricingError(f"第 {number} 行吨数必须为正数，请核对")
 
-        # 数据行
-        if re.match(r"M\d+", size) and qty_tons:
-            if "125" in current_din.upper():
-                desc = f"FLAT WASHER, DIN 125-1A, {size} ZP"
-                standard = "DIN 125"
-            elif "9021" in current_din.upper():
-                desc = f"FLAT WASHER, DIN 9021, {size} ZP"
-                standard = "DIN 9021"
-            elif "127" in current_din.upper():
-                desc = f"SPRING LOCK WASHER, DIN 127, {size} ZP"
-                standard = "DIN 127"
-            else:
-                din_num = re.sub(r"[A-Za-z\s]", "", current_din.split()[0]) if current_din else ""
-                desc = f"FLAT WASHER, DIN {din_num}, {size} ZP"
-                standard = f"DIN {din_num}"
-
-            items.append({
-                "description_raw": f"{size} — {current_din}",
-                "description": desc,
-                "standard": standard,
-                "part_no": None,
-                "barcode": None,
-                "quantity": qty_tons,
-                "unit": "tons",
-                "kg_mpcs": None,
-                "qty_box": None,
-                "din_group": current_din,
-                "size": size,
-            })
-
+        din_num = re.match(r"^DIN\s*(\d+)", current_din, re.I)[1]
+        standard = f"DIN {din_num}"
+        items.append({
+            "source_row": number,
+            "description_raw": f"{size} — {current_din}",
+            "description": f"{current_din} {size}",
+            "standard": standard,
+            "part_no": None,
+            "barcode": None,
+            "quantity": qty_tons,
+            "unit": "tons",
+            "kg_mpcs": None,
+            "qty_box": None,
+            "din_group": current_din,
+            "size": size,
+        })
+    if not items:
+        raise PricingError("垫圈询价单没有有效明细，请核对")
+    if skipped and summary is None:
+        raise PricingError("存在空数量规格且未提供总吨数，请核对")
+    if summary is not None and not math.isclose(
+            summary, math.fsum(i["quantity"] for i in items), rel_tol=0, abs_tol=1e-7):
+        raise PricingError("合计与明细吨数不符，请核对")
+    _, basis = _price_column(rows[header])
+    if skipped or basis is None or "," in rows[header][qty_col] or summary is not None:
+        return dict(format="review", source_file=doc.source_path, items=items,
+                    currency=basis.currency if basis else None,
+                    price_unit=basis.label if basis else None, review_only=True, skipped_rows=skipped,
+                    review_reason="请核对分组、空白规格、吨数合计和报价币种")
     return {
         "buyer_name_en": None,
         "buyer_name_ru": None,

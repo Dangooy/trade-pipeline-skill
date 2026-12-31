@@ -54,6 +54,7 @@ def _compute_packing(
     cartons_per_pallet: int = DEFAULT_CARTONS_PER_PALLET,
     pallet_self_weight_kg: float = DEFAULT_PALLET_SELF_WEIGHT_KG,
     measurement_per_pallet_m3: float = DEFAULT_MEASUREMENT_PER_PALLET_M3,
+    preserve_net: bool = False,
 ) -> tuple[list[PackingLine], dict]:
     # 空订单守卫:此前空 items 会静默产出"1 托、毛重=托盘自重"的空货 PL
     if not items:
@@ -85,17 +86,13 @@ def _compute_packing(
             eff_kg_per_carton = kg_override if kg_override is not None and kg_override > 0 else kg_per_carton
             cartons = max(1, math.ceil(nw / eff_kg_per_carton)) if nw > 0 else 1
 
-        kg_ctn = round(nw / cartons, 2) if cartons > 0 else 0
-        # B3:行净重 = 每箱重 × 箱数(而非真实净重),保证单据内
-        # "KGS/CTN × CTS = NET WEIGHT" 与 "Σ行净重 = 合计" 恒成立——
-        # 报关算术核查看的是单据内部自洽(100kg/3箱 → 33.33×3=99.99)。
-        # 与磅秤实重的偏差 ≤ 0.005×箱数 kg,远低于称重精度;CI 净重改读
-        # PL 回写的 total_net_weight,两单同源不会分叉。
-        row_net = round(kg_ctn * cartons, 2)
+        # Formal documents retain the source net. The displayed average is not a scale reading.
+        kg_ctn = nw / cartons if preserve_net else round(nw / cartons, 2)
+        row_net = nw if preserve_net else round(kg_ctn * cartons, 2)
 
         lines.append(PackingLine(
             description=item.description,
-            group_key=item.group_key or "",
+            group_key=item.group_key or (item.standard if preserve_net else "") or "",
             pcs=item.quantity,
             net_weight_kg=row_net,
             cartons=cartons,
@@ -178,7 +175,7 @@ def resolve_packing_params(config, review):
     }
 
 
-def compute_packing_summary(items, config, review=None, allow_missing_weight=False):
+def compute_packing_summary(items, config, review=None, allow_missing_weight=False, *, preserve_net=False):
     """单一装箱计算入口（B-1）：缺重量检查 + 参数解析 + _compute_packing。
 
     PL writer 的 write() 与 pipeline 的“出单前预算”都调它 —— 两者用同一个函数、
@@ -195,7 +192,7 @@ def compute_packing_summary(items, config, review=None, allow_missing_weight=Fal
         if missing:
             raise PackingInfoMissingError(missing)
     params = resolve_packing_params(config, review)
-    return _compute_packing(items, **params)
+    return _compute_packing(items, preserve_net=preserve_net, **params)
 
 
 def apply_packing_summary_to_derived(model, summary):
@@ -228,9 +225,10 @@ class PLWriterLite(BaseWriter):
         # safety net（缺重量抛 PackingInfoMissingError）+ 参数解析 + _compute_packing
         # 全部封装在内；PL 与 pipeline 的出单前预算调的是同一个函数，
         # 因此两者用的是同一套参数、算的同一批数据，CI/PL 数字必然一致。
+        preserve_net = actual_packing is None and kwargs.get("preserve_net", False)
         if actual_packing is None:
             packing_lines, summary = compute_packing_summary(
-                items, self.config, review=kwargs.get("packing_review"),
+                items, self.config, preserve_net=preserve_net, review=kwargs.get("packing_review"),
                 allow_missing_weight=kwargs.get("allow_missing_weight", False),
             )
         else:
@@ -242,7 +240,7 @@ class PLWriterLite(BaseWriter):
 
         col_widths = {"A": 6, "B": 40, "C": 10, "D": 12, "E": 12, "F": 14, "G": 14}
         for letter, w in col_widths.items():
-            ws.column_dimensions[letter].width = w
+            ws.column_dimensions[letter].width = 18 if preserve_net and letter == "D" else w
 
         # 打印版式在所有行写完后统一设置（A4 竖版 / 一页宽 / 重复表头），
         # 见文件末尾。Description 是独立的 B 列（C 列已有箱数数据），不能
@@ -299,9 +297,9 @@ class PLWriterLite(BaseWriter):
         R += 1
 
         # Column headers
-        unit = "pcs" if actual_packing is None else items[0].unit
+        unit = items[0].unit if actual_packing is not None or preserve_net else "pcs"
         qty_fmt = "#,##0" if unit == "pcs" else "#,##0.00"
-        headers = ["No.", "Description", "Cartons", "KGS/CTN", f"Qty ({unit})",
+        headers = ["No.", "Description", "Cartons", "AVG KGS/CTN" if preserve_net else "KGS/CTN", f"Qty ({unit})",
                    "Net Weight", "Gross Weight"]
         header_fill = PatternFill("solid", fgColor="1F3864")
         HDR_ROW = R
@@ -331,11 +329,11 @@ class PLWriterLite(BaseWriter):
             _sc(ws, R, 3, value=line.cartons, font=_fnt(10), align=_aln("right"),
                 border=thin_bottom, num_fmt="#,##0")
             _sc(ws, R, 4, value=line.kg_per_carton, font=_fnt(10), align=_aln("right"),
-                border=thin_bottom, num_fmt="#,##0.00")
+                border=thin_bottom, num_fmt="#,##0.00######" if preserve_net else "#,##0.00")
             _sc(ws, R, 5, value=line.pcs, font=_fnt(10), align=_aln("right"),
                 border=thin_bottom, num_fmt=qty_fmt)
             _sc(ws, R, 6, value=line.net_weight_kg, font=_fnt(10), align=_aln("right"),
-                border=thin_bottom, num_fmt="#,##0.00")
+                border=thin_bottom, num_fmt="#,##0.00######" if preserve_net else "#,##0.00")
             _sc(ws, R, 7, value=line.gross_weight_kg, font=_fnt(10), align=_aln("right"),
                 border=thin_bottom, num_fmt="#,##0.00")
             ws.row_dimensions[R].height = _wrapped_height(
