@@ -190,3 +190,73 @@ def check_weight(ws, b, items, read):
         )
         exact += qty
         alt = alt + other if alt is not None and other is not None else None
+
+
+def group_evidence(ws, block, read):
+    """Check that a proposed section label has no amount and introduces detail rows."""
+    if "groups" not in block:
+        return {}
+    labels = block["groups"]
+    require(
+        isinstance(labels, list)
+        and 0 < len(labels) <= 256
+        and all(type(v) is int for v in labels)
+        and labels == sorted(set(labels)),
+        "分组行格式或次序错误",
+    )
+    h = block["header"]
+    desc, qty = block["description"], block["quantity"]
+    require(
+        desc != qty and type(h) is int and h < labels[0] and labels[-1] < ws.max_row,
+        "分组行超出明细范围",
+    )
+    lines = {n for lo, hi in block["rows"] for n in range(lo, hi + 1)}
+    require(not lines.intersection(labels), "分组与明细重叠")
+    result = {}
+    next_line = None
+    for n in reversed(labels):
+        if n + 1 in lines:
+            next_line = n + 1
+        else:
+            require(n + 1 in result, "组标题后须直接接明细或下一级组标题")
+        label = read(ws, desc + str(n))
+        first = read(ws, desc + str(next_line))
+        for cell in ws[n]:
+            if cell.value is None or cell.column_letter == desc:
+                continue
+            col = cell.column_letter
+            require(
+                col != qty
+                and read(ws, col + str(h)).casefold() in {"code", "item code", "物料号", "货号"}
+                and re.fullmatch(r"[\w.-]+", read(ws, cell.coordinate)),
+                f"第 {n} 行含非编码数据，不得作为组标题",
+            )
+        normalized = " ".join(label.upper().replace("М", "M").split())
+        sample = " ".join(first.upper().replace("М", "M").split())
+        match = re.fullmatch(
+            r"(?:(?:DIN|ISO|ГОСТ) )?(\d{3,6}(?:-\d+)?)(?: \d{1,2}[,.]\d)?", normalized
+        )
+        size = re.fullmatch(r"M ?(\d{1,3})", normalized)
+        if match:
+            prefix = (
+                normalized.split()[0]
+                if normalized.split()[0] in ("DIN", "ISO", "ГОСТ")
+                else "(?:DIN|ISO|ГОСТ)"
+            )
+            require(
+                re.search(prefix + r"\s*" + re.escape(match[1]) + r"(?![\d-])", sample),
+                f"第 {n} 行标准号无明细佐证",
+            )
+        elif size:
+            require(re.search(r"M ?" + size[1] + r"(?![\d.,])", sample), f"第 {n} 行尺寸无明细佐证")
+        elif normalized.startswith("GR "):
+            grade = normalized[3:]
+            require(
+                re.fullmatch(r"\d{1,2}", grade)
+                and re.search(r"(?<!\d)" + grade + r"(?!\d)", sample),
+                f"第 {n} 行等级待核对",
+            )
+        else:
+            raise PricingError(f"第 {n} 行无法确认是组标题")
+        result[n] = dict(cell=desc + str(n), label=label, first_detail=next_line)
+    return result

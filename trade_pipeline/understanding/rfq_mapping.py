@@ -209,6 +209,7 @@ def execute(path, plan_file):
             if not isinstance(b, dict) or not required <= set(b) <= required | {
                 "header",
                 "context",
+                "groups",
                 "unit_column",
                 "multiply",
             }:
@@ -220,6 +221,8 @@ def execute(path, plan_file):
                 or not re.fullmatch(r"[A-Z]{1,3}[1-9]\d{0,3}", b["context"])
             ):
                 raise PricingError("分组来源必须是单个单元格")
+            if "groups" in b:
+                require(plan.get("version") == 2 and "header" in b, "分组必须指定 v2 和表头")
             if "unit_column" in b:
                 require(_column(b["unit_column"]) <= ws.max_column, "单位列越界")
             if "multiply" in b:

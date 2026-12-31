@@ -124,3 +124,29 @@ def test_rust_parity(tmp_path, capsys):
 def test_extra_column(tmp_path):
     with pytest.raises(PricingError):
         run(tmp_path, [["A 4 pcs", "B 2 pcs"]], inline())
+
+
+def test_group_evidence(tmp_path):
+    rows = [["Code", "Item", "Qty pcs"], [9, "DIN 1234", None], [78, "Nut M6 DIN 1234", 67]]
+    b = dict(header=1, rows=[[3, 3]], description="B", quantity="C", unit="pcs", groups=[2])
+    out, _, _ = run(tmp_path, rows, b)
+    assert out["group_evidence"] == [dict(cell="B2", label="DIN 1234", first_detail=3)]
+    for label in ("M 6", "1234", "ISO 1234"):
+        rows[1][1] = label
+        if label == "ISO 1234":
+            with pytest.raises(PricingError):
+                run(tmp_path, rows, b)
+        else:
+            assert run(tmp_path, rows, b)[0]["items"][0]["quantity"] == 67
+    for group in (
+        [9, "DIN 1234", 7],
+        [9, "M8", None],
+        [9, "DIN 2345", None],
+        [9, "8", None],
+        [9, "Subtotal", None],
+        [9, "DIN 1234", "=1+2"],
+    ):
+        with pytest.raises(PricingError):
+            run(tmp_path, [rows[0], group, rows[2]], b)
+    with pytest.raises(PricingError):
+        run(tmp_path, [["Weight", "Item", "Qty pcs"], [8, "DIN 1234", None], rows[2]], b)

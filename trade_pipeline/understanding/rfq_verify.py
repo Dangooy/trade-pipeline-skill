@@ -8,7 +8,7 @@ from openpyxl import load_workbook
 from openpyxl.utils import column_index_from_string
 
 from ..models.amounts import PricingError
-from .rfq_parts import check_parts, check_weight, require
+from .rfq_parts import check_parts, check_weight, group_evidence, require
 from ..extractors.excel_extractor import MAX_ROWS
 
 
@@ -243,6 +243,7 @@ def verify(data, plan, items):
         headers = {}
         cursor = 0
         totals = set()
+        groups = {}
         for b in plan["blocks"]:
             begin = cursor
             for start, end in b["rows"]:
@@ -270,8 +271,12 @@ def verify(data, plan, items):
                             _check(ws, b, n, items[cursor], headers)
                         cursor += 1
                     seen.add(n)
+            marked = group_evidence(ws, b, _value)
+            require(groups.keys().isdisjoint(marked), "分组重复")
+            groups.update(marked)
             if b.get("op") == "kg_total":
                 totals.add(check_weight(ws, b, items[begin:cursor], _value))
+        require(groups.keys().isdisjoint(seen | totals), "分组与数据冲突")
         require(seen and cursor == len(items), "输出条数不一致")
         reserved = (
             set()
@@ -288,7 +293,7 @@ def verify(data, plan, items):
             if not cells:
                 continue
             ignored.append(n)
-            if n in reserved:
+            if n in reserved or n in groups:
                 continue
             for c in cells:
                 if c.column_letter in part_columns and re.search(
@@ -328,6 +333,7 @@ def verify(data, plan, items):
             review="请核对未映射行、其他表、单位与商品语义",
             skipped_rows=ignored,
             reserved_and_total_rows=sorted(reserved),
+            group_evidence=[groups[n] for n in sorted(groups)],
             verified_weight_totals=sorted(totals),
             items=items,
         )

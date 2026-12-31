@@ -95,3 +95,4 @@ python -m trade_pipeline --price-update "quotation.xlsx" --model "order_model.js
 - 连续的整数公斤明细且紧接原文公斤合计时使用 {"op":"kg_total","header":1,"description":"A","quantity":"B","unit":"kgs","rows":[[2,5]]}。不包含合计行。数字分组解释不唯一、公式、缺合计均暂停。
 - 证据不足时只给一个块 {"pause":"unit"}。原因可选 unit（单位不明）、pack（只有包装或计价量）、missing（缺量）、conflict（证据冲突）。不得用旧规则重试以绕过暂停。
 - 校验失败时回到原文说明具体位置。存在漏读或冲突的整表不得作为有效订单。仓库中的 experiments/rfq_model_trial.py 仅供合成测试。
+- 普通列映射的独立分组标题可在该块内加 "groups":[2,8]。只列有明确标准号、M 尺寸或 GR 等级证据的标题行，不含商品行。核对 group_evidence 中的原文与首条明细。仅有裸数字、合计或数量的行不可用此选项跳过。
