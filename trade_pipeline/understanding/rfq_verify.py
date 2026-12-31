@@ -416,6 +416,15 @@ def verify(data, plan, items, *, expected_header=None):
                     for b in plan["blocks"]
                 ):
                     continue
+                # Only a verified header may contain a bare currency/MPCS rate.
+                rate = re.fullmatch(r"([A-Z]{3})\s*/\s*1000\s*PCS", str(c.value).strip().upper())
+                if (
+                    rate
+                    and rate[1] in CURRENCIES
+                    and any(b.get("header") == n for b in plan["blocks"])
+                ):
+                    _value(ws, c.coordinate)
+                    continue
                 if re.fullmatch(
                     r"(?:FOB\s+)?(?:unit\s+)?price\s*/\s*1000\s*pcs", str(c.value).strip(), re.I
                 ):
