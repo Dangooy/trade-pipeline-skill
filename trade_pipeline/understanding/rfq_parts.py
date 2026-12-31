@@ -248,6 +248,25 @@ def group_evidence(ws, block, read):
                 unresolved.append((desc + str(n), "标准号无明细佐证"))
         elif size:
             require(re.search(r"M ?" + size[1] + r"(?![\d.,])", sample), f"第 {n} 行尺寸无明细佐证")
+        elif (
+            (form := re.fullmatch(r"FORM ([A-Z])", normalized))
+            or (std := re.fullmatch(r"DIN (\d{3,6}) (?:ШАЙБА|WASHER|NUT|ГАЙКА)", normalized))
+            or (
+                hv_label := re.fullmatch(
+                    r"(?:СТАЛЬ\. С ПОКРЫТИЕМ |STEEL )?(\d{2,4}) HV", " ".join(label.upper().split())
+                )
+            )
+        ):
+            require(labels[-1] + 1 == min(lines) and len(labels) <= 2, "特性分组须单独分块")
+            if form:
+                pattern = rf"\bFORM +{form[1]}\b"
+            elif std:
+                pattern = rf"\bDIN *{std[1]}(?![\d-])"
+            else:
+                pattern = rf"(?<![\d.,]){hv_label[1]} *HV\b"
+            for detail in sorted(lines):
+                value = read(ws, desc + str(detail))
+                require(re.search(pattern, value, re.I), f"第 {detail} 行特性与分组不符")
         elif normalized == "FINE" or (
             hardness := re.fullmatch(r"(DIN|ISO) (\d{3,6}) (\d{2,4}) ?HV", normalized)
         ):

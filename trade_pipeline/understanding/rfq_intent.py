@@ -4,6 +4,9 @@ import re
 import unicodedata
 
 from ..models.amounts import PricingError
+from ..models.currencies import CURRENCIES
+
+_RATE_CODES = "|".join(CURRENCIES).lower() + "|rmb"
 
 _ROLE = re.compile(
     r"\b(?:prev(?:ious)?|last|prior|historical|stock|inventory|shipped|delivered|"
@@ -18,7 +21,7 @@ _CANDIDATE = re.compile(
     re.I,
 )
 _AUX = re.compile(
-    r"\b(?:cny|usd|eur|rmb)\s*(?:/\s*)?1000\b|千支价|[/]\s*(?:1000|mpcs)|\b(?:box|boxes|pack\w*|cartons?|moq|minimum|price|cost|"
+    rf"\b(?:{_RATE_CODES})\s*(?:/\s*)?1000\b|千支价|[/]\s*(?:1000|mpcs)|\b(?:box|boxes|pack\w*|cartons?|moq|minimum|price|cost|"
     r"per|amount|weight)\b|单重|每箱|每包|箱数|千只|单价|金额|最低起订|包装|千件|起订量|цена",
     re.I,
 )
@@ -75,7 +78,7 @@ def check_headers(ws, blocks, expected_header, read, unit_of):
             if text == title:
                 raise PricingError("数量栏同名，须核对本次有效列")
             if _unit_label(ws, b, c, read) or re.fullmatch(
-                r"(?:cny|usd|eur|rmb)\s*/\s*(?:kgs?|pcs?)", text
+                rf"(?:{_RATE_CODES})\s*/\s*(?:kgs?|pcs?)", text
             ):
                 continue
             if _AUX.search(text) or not (_CANDIDATE.search(text) or secondary(text)):
@@ -96,3 +99,58 @@ def check_headers(ws, blocks, expected_header, read, unit_of):
             )
         )
     return evidence
+
+
+def pricing_headers(ws, blocks):
+    """Collect explicit pricing constraints. Never obtain a price from an RFQ."""
+    result = []
+    headers = {b.get("header") for b in blocks if type(b.get("header")) is int}
+    for n in sorted(headers):
+        if not 1 <= n <= ws.max_row:
+            continue
+        for cell in ws[n]:
+            if cell.data_type != "s" or not cell.value:
+                continue
+            name = normalized(cell.value).upper()
+            monetary = re.search(r"\b(?:PRICE|AMOUNT|CURRENCY|ЦЕНА|ИТОГО)\b|单价|报价|币种", name)
+            # Require a unit rate or an explicit monetary heading. Qty/Kgs is
+            # not a price and a currency code may also be a common word.
+            rate = re.search(
+                r"\b([A-Z]{3})\s*(?:/| PER |\s)\s*(1,?000\s*PCS?|MPCS|PCS?|KGS?|КГ|TONS?|MT)\b",
+                name,
+            )
+            if rate and (
+                rate[1] in ("QTY", "QTT", "MOQ", "BOX", "PER", "NET")
+                or (rate[1] not in CURRENCIES and rate[1] != "RMB" and "/" not in rate[0])
+            ):
+                rate = None
+            if not rate and not monetary:
+                continue
+            codes = set(re.findall(rf"\b(?:{_RATE_CODES.upper()})\b", name))
+            if rate:
+                codes.add(rate[1])
+            if not codes:
+                continue
+            units = set()
+            for raw in re.findall(
+                r"(?<![A-Z0-9])(?:1,?000\s*PCS?|MPCS|PCS?|KGS?|КГ|1?TONS?|MT)\b", name
+            ):
+                token = raw.replace(",", "").replace(" ", "")
+                units.add(
+                    "MPCS"
+                    if token.startswith(("1000", "MPCS"))
+                    else "KG"
+                    if token in ("KG", "KGS", "КГ")
+                    else "TON"
+                    if token in ("1TON", "1TONS", "TON", "TONS", "MT")
+                    else "PC"
+                )
+            result.append(
+                dict(
+                    cell=cell.coordinate,
+                    header=str(cell.value),
+                    currencies=sorted({"CNY" if c == "RMB" else c for c in codes}),
+                    modes=sorted(units),
+                )
+            )
+    return result

@@ -8,6 +8,7 @@ from openpyxl import load_workbook
 from openpyxl.utils import column_index_from_string
 
 from ..models.amounts import PricingError
+from ..models.currencies import CURRENCIES
 from .rfq_intent import check_headers
 from .rfq_parts import check_parts, check_weight, group_evidence, require
 from ..extractors.excel_extractor import MAX_ROWS
@@ -284,7 +285,7 @@ def _reserved_tail(ws, blocks, seen):
         if ws[q + str(n)].value is not None or ws[d + str(n)].value is not None:
             return set()
         for cell in row:
-            if cell.value is None or cell.value in ("USD", "CNY", "EUR"):
+            if cell.value is None or str(cell.value).strip().upper() in CURRENCIES:
                 continue
             if cell.data_type != "f" or not re.fullmatch(
                 r"=[A-Z0-9(),*/.+<> =$-]+", str(cell.value)
@@ -352,6 +353,26 @@ def verify(data, plan, items, *, expected_header=None):
                 totals.add(check_weight(ws, b, items[begin:cursor], _value))
         require(groups.keys().isdisjoint(seen | totals), "分组与数据冲突")
         require(seen and cursor == len(items), "输出条数不一致")
+        if any("schedule_total" in b for b in plan["blocks"]):
+            from .rfq_schedule import verify_schedule
+
+            audit = verify_schedule(ws, plan["blocks"], items, _value)
+            return dict(
+                sheet=ws.title,
+                other_sheets=[s for s in book.sheetnames if s != ws.title],
+                review_only=True,
+                status="仅预览，未生成单证",
+                review="逐项核对空量规格、技术要求和合计，未填写数量不代表零",
+                skipped_rows=[
+                    n
+                    for n, row in enumerate(ws.values, 1)
+                    if n not in seen and any(v is not None for v in row)
+                ],
+                reserved_and_total_rows=[],
+                quantity_headers=evidence,
+                items=items,
+                **audit,
+            )
         reserved = (
             set()
             if any("op" in b for b in plan["blocks"])
@@ -360,14 +381,27 @@ def verify(data, plan, items, *, expected_header=None):
         packing_totals = _packing_summary(ws, plan["blocks"], seen)
         part_columns = {b["column"] for b in plan["blocks"] if b.get("op") == "parts"}
         ignored = []
+        preamble = []
+        first_header = min((b.get("header", 1) for b in plan["blocks"]), default=1)
         for row in ws.iter_rows():
             n = row[0].row
             if n in seen:
                 continue
-            cells = [c for c in row if c.value is not None]
+            cells = [c for c in row if c.value is not None and str(c.value).strip()]
             if not cells:
                 continue
             ignored.append(n)
+            if n < first_header and len(cells) == 1 and cells[0].data_type == "s":
+                try:
+                    label = _value(ws, cells[0].coordinate)
+                except PricingError:
+                    label = ""  # Hidden titles stay unexplained and cannot enter a quote.
+                if re.fullmatch(
+                    r"\[?(?:report|title|quotation|request for quotation|inquiry|rfq|询价单|报价单)\]?",
+                    label,
+                    re.I,
+                ):
+                    preamble.append(dict(row=n, cell=cells[0].coordinate, text=label))
             if n in reserved or n in groups or n in packing_totals:
                 continue
             for c in cells:
@@ -412,6 +446,7 @@ def verify(data, plan, items, *, expected_header=None):
             review_only=True,
             review="请核对未映射行、其他表、单位与商品语义",
             skipped_rows=ignored,
+            **({"verified_preamble": preamble} if preamble else {}),
             reserved_and_total_rows=sorted(reserved | packing_totals),
             group_evidence=[groups[n] for n in sorted(groups)],
             quantity_headers=evidence,

@@ -129,13 +129,15 @@ def _extract(ws, block, n):
 
 def execute(path, plan_file, *, expected_unit=None, expected_header=None):
     """Only a verified preview can leave this function, never an OrderModel."""
-    return verified_mapping(path, plan_file, expected_unit=expected_unit,
-                            expected_header=expected_header)["preview"]
+    return verified_mapping(
+        path, plan_file, expected_unit=expected_unit, expected_header=expected_header
+    )["preview"]
 
 
 def verified_mapping(path, plan_file, *, expected_unit, expected_header):
     """Bind evidence to exactly the bytes checked, including the mapping and task."""
     from .rfq_verify import verify, check_requested_unit
+    from .rfq_intent import pricing_headers
 
     data, digest = snapshot(path)
     if Path(plan_file).stat().st_size > 256000:
@@ -244,6 +246,7 @@ def verified_mapping(path, plan_file, *, expected_unit, expected_header):
                 "groups",
                 "unit_column",
                 "multiply",
+                "schedule_total",
             }:
                 raise PricingError("禁止额外字段、直接填值或可执行表达式")
             if b["unit"] not in ("pcs", "kgs", "tons", "pairs"):
@@ -253,6 +256,14 @@ def verified_mapping(path, plan_file, *, expected_unit, expected_header):
                 or not re.fullmatch(r"[A-Z]{1,3}[1-9]\d{0,3}", b["context"])
             ):
                 raise PricingError("分组来源必须是单个单元格")
+            if "schedule_total" in b:
+                require(
+                    plan.get("version") == 2
+                    and isinstance(b["schedule_total"], str)
+                    and "context" in b
+                    and type(b.get("header")) is int,
+                    "规格表需 v2、分组及合计",
+                )
             if "groups" in b:
                 require(plan.get("version") == 2 and "header" in b, "分组必须指定 v2 和表头")
             if "unit_column" in b:
@@ -269,6 +280,7 @@ def verified_mapping(path, plan_file, *, expected_unit, expected_header):
                     raise PricingError("明细重复或未按源表顺序排列")
                 items.append(_extract(ws, b, n))
                 last = n
+        price_evidence = pricing_headers(ws,blocks)
     finally:
         book.close()
     if failed_parts:
@@ -280,9 +292,13 @@ def verified_mapping(path, plan_file, *, expected_unit, expected_header):
         verify(data, plan, items, expected_header=expected_header), expected_unit
     )
     return dict(
-        source_sha256=digest, plan_sha256=hashlib.sha256(raw).hexdigest(),
-        expected_unit=expected_unit, expected_header=expected_header,
-        blocks=blocks, preview=preview,
+        source_sha256=digest,
+        plan_sha256=hashlib.sha256(raw).hexdigest(),
+        expected_unit=expected_unit,
+        expected_header=expected_header,
+        blocks=blocks,
+        pricing_headers=price_evidence,
+        preview=preview,
     )
 
 

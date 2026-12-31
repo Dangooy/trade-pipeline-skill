@@ -1,6 +1,7 @@
 """Read-only reconciliation of staged trade records. No approval or file writes."""
 
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation
+from trade_pipeline.models.currencies import currency_spec
 import argparse
 import json
 from pathlib import Path
@@ -34,6 +35,8 @@ def _read(doc, role, unit, order, currency, issues):
     result = {}
     refs = set()
     amount = Decimal(0)
+    rounded_lines = Decimal(0)
+    money = currency_spec(currency).money
     for row in lines:
         sku = _text(row, "sku")
         ref = _text(row, "ref")
@@ -59,7 +62,7 @@ def _read(doc, role, unit, order, currency, issues):
             slot.update(price=price / divisor)
             stated = _value(row.get("amount"))
             computed = qty * price / divisor
-            if _money(stated) != _money(computed):
+            if money(stated) != money(computed):
                 issues.append(
                     dict(
                         kind="line_amount",
@@ -71,12 +74,16 @@ def _read(doc, role, unit, order, currency, issues):
                     )
                 )
             amount += stated
-    if role != "pl" and _money(amount) != _money(_value(doc.get("total"))):
+            rounded_lines += money(stated)
+    if role != "pl" and rounded_lines != money(amount):
+        issues.append(dict(kind="rounding_policy", doc=role, by_line=str(rounded_lines),
+                           by_total=str(money(amount))))
+    if role != "pl" and money(amount) != money(_value(doc.get("total"))):
         issues.append(
             dict(
                 kind="total_amount",
                 doc=role,
-                calculated=str(_money(amount)),
+                calculated=str(money(amount)),
                 shown=str(doc["total"]),
             )
         )
@@ -87,10 +94,6 @@ def _read(doc, role, unit, order, currency, issues):
                 dict(kind="total_" + field, doc=role, calculated=str(total), shown=str(doc[field]))
             )
     return result
-
-
-def _money(d):
-    return d.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 
 def _receipts(records, docs, issues):

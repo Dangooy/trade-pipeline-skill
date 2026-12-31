@@ -31,16 +31,27 @@ def _encode(record):
     return json.dumps(record, sort_keys=True, ensure_ascii=False, allow_nan=False).encode()
 
 
-def prepare(source, plan, unit, header=None):
+def prepare(source, plan, unit, header=None, *, confirmed_blanks=None):
     require(unit in ("pcs", "kgs", "tons"), "需明确件、公斤或吨，不能用件替代对")
     record = verified_mapping(source, plan, expected_unit=unit, expected_header=header)
     review = record["preview"]
     require(not review["other_sheets"], "有其他工作表，整单范围待核对")
+    blank_cells = [v["quantity_cell"] for v in review.get("blank_quantities", [])]
+    if blank_cells or confirmed_blanks is not None:
+        require(
+            blank_cells and confirmed_blanks == ",".join(blank_cells),
+            f"空量规格需独立确认排除范围：{','.join(blank_cells)}",
+        )
+        record["confirmed_exclusions"] = blank_cells
     covered = set(review["reserved_and_total_rows"] + review["verified_weight_totals"])
+    if review.get("schedule_total"):
+        # The schedule verifier has classified all rows, including dimensions and blanks.
+        covered.update(review["skipped_rows"])
+    covered.update(v["row"] for v in review.get("verified_preamble", []))
     for b in record["blocks"]:
         covered.add(b.get("header"))
         groups = b.get("groups", [])
-        if groups or "context" in b:
+        if (groups or "context" in b) and "schedule_total" not in b:
             require(
                 groups
                 and b.get("context") == b["description"] + str(groups[-1])
@@ -50,9 +61,6 @@ def prepare(source, plan, unit, header=None):
         covered.update(groups)
     unexplained = sorted(set(review["skipped_rows"]) - covered)
     require(not unexplained, f"有未解释行，暂停报价：{unexplained[:20]}")
-    for row in review["items"]:
-        if "span" in row:
-            require(not re.search(r"\s[-—–]$", row["description_raw"]), "同格品名尾部分隔符待核对")
     raw = _encode(record)
     key = hashlib.sha256(raw).hexdigest()
     root = _store()
@@ -97,8 +105,9 @@ def _line(row):
         weight = float(qty * (1000 if unit == "tons" else 1))
     group = row.get("group", "")
     # Retain contextual labels (e.g. a size alone is not a product).
-    in_desc = " ".join(group.upper().split()) in " ".join(desc.upper().split())
-    title = desc if in_desc else f"{group} / {desc}"
+    display = re.sub(r"\s+[-—–]$", "", desc) if "span" in row else desc
+    in_desc = " ".join(group.upper().split()) in " ".join(display.upper().split())
+    title = display if in_desc else f"{group} / {display}"
     require(
         len(title) <= 32767 and not title.lstrip().startswith(("=", "+", "-", "@")),
         "品名或分组需核对",
@@ -117,6 +126,13 @@ def _line(row):
 def to_order(source, key, config, order, buyer, price_unit):
     record = _load(source, key)
     basis = parse_price_unit(price_unit)
+    require("pricing_headers" in record, "旧快照缺少计价核对，须重新验证")
+    for entry in record["pricing_headers"]:
+        require(
+            entry["currencies"] == [basis.currency]
+            and (not entry["modes"] or entry["modes"] == [basis.mode.label]),
+            f"{entry['cell']} 计价表头与 {basis.label} 不一致，需核对本次报价范围",
+        )
     unit = record["expected_unit"]
     require(basis.mode.by_weight == (unit in ("kgs", "tons")), "计价方式与已核对的采购单位不匹配")
     require(buyer in config.get("buyers", {}), "客户 ID 未配置")
@@ -225,7 +241,9 @@ def dispatch(args, parser):
             "quote_only",
         }
     )
-    allowed = required | ({"expected_header"} if preparing else {"config_file"})
+    allowed = required | (
+        {"expected_header", "confirmed_blank_cells"} if preparing else {"config_file"}
+    )
     supplied = {k for k, v in vars(args).items() if v is not None and v is not False}
     if supplied - allowed or not all(getattr(args, k) for k in required):
         parser.error(
@@ -233,7 +251,13 @@ def dispatch(args, parser):
             + " ".join("--" + k.replace("_", "-") for k in sorted(required))
         )
     if preparing:
-        return prepare(args.input, args.prepare_quote, args.expected_unit, args.expected_header)
+        return prepare(
+            args.input,
+            args.prepare_quote,
+            args.expected_unit,
+            args.expected_header,
+            confirmed_blanks=args.confirmed_blank_cells,
+        )
     # No demo configuration fallback in a confirmed handoff.
     with open(args.config_file or config_path(), encoding="utf-8") as f:
         config = yaml.safe_load(f)

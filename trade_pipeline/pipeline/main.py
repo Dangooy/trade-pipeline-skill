@@ -8,6 +8,7 @@ pipeline/main.py — MVP 主编排脚本
   python -m trade_pipeline --input <询价单.xlsx> --order <订单号> --buyer <buyer_id>
 """
 from copy import deepcopy
+from trade_pipeline.models.currencies import currency_spec
 import argparse
 import hashlib
 import json
@@ -434,7 +435,7 @@ def _render_trade_docs(model, config: dict, output_dir: str, order_no: str,
         ci_info = ci_writer.write(ci_path)
         results["outputs"]["ci_xlsx"] = ci_path
         print(f"      → {ci_path}")
-        print(f"      CI No.: {ci_info['ci_number']} | 金额: {model.order.currency} {ci_info['total_amount']:,.2f}")
+        print(f"      CI No.: {ci_info['ci_number']} | 金额: {model.order.currency} {ci_info['total_amount']:,.{currency_spec(model.order.currency).digits}f}")
         # 选项 A：毛重非权威值时必须让用户知道，不能默默用估算数（1.036 是经验系数，
         # 不是真实称重/托盘自重算出来的）。不改行为，只让它可见。
         if ci_info.get("gross_from_budget") is False:
@@ -1066,7 +1067,7 @@ def _stage_price_update(
         ci_writer = CIWriter(model, config)
         ci_info = ci_writer.write(ci_path)
         print("  CI 已暂存，等待整组校验")
-        print(f"     CI No.: {ci_info['ci_number']} | 金额: {model.order.currency} {ci_info['total_amount']:,.2f}")
+        print(f"     CI No.: {ci_info['ci_number']} | 金额: {model.order.currency} {ci_info['total_amount']:,.{currency_spec(model.order.currency).digits}f}")
         result["ci_path"] = ci_path
         # 选项 A：毛重为估算值时明确提示（与 run() 路径同一文案口径）
         if ci_info.get("gross_from_budget") is False:
@@ -1117,6 +1118,7 @@ def main():
     mode.add_argument("--rfq-plan", help="按宿主提出的本地 JSON 映射核对，只能用于预览")
     mode.add_argument("--prepare-quote", help="核对 JSON 映射并在本机保存待复核快照")
     mode.add_argument("--quote-from-review", help="按已核准的本机快照摘要生成待填价报价单")
+    parser.add_argument("--confirmed-blank-cells", help="已另行确认本次排除的全部空量格，按行逗号分隔")
     parser.add_argument("--price-unit", help="本单明确计价口径，例如 EUR/MPCS")
     parser.add_argument("--review-rfq", action="store_true",
                         help="仅在本地解析并显示询价明细，不读客户配置、不写文件")
@@ -1155,6 +1157,8 @@ def main():
             sys.exit(1)
         print(json.dumps(result, ensure_ascii=False))
         return
+    if args.confirmed_blank_cells is not None:
+        parser.error("--confirmed-blank-cells 仅用于 --prepare-quote")
     if args.price_unit is not None:
         parser.error("--price-unit 仅用于 --quote-from-review")
     if args.expected_header is not None and not args.rfq_plan:

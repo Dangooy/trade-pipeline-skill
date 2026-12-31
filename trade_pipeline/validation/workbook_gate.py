@@ -80,7 +80,9 @@ def _check_sheet(ws, role, model, basis, lines, summary):
         else:
             source = cols[int(basis.mode.by_weight)]
             divisor = f"/{basis.mode.divisor}" if basis.mode.divisor != 1 else ""
-            formula = f"=ROUND({source}{row}{divisor}*{cols[2]}{row},2)"
+            formula = f"=ROUND({source}{row}{divisor}*{cols[2]}{row},{basis.spec.digits})"
+            if ws[f"{cols[3]}{row}"].number_format != basis.spec.amount_format:
+                raise ValueError(f"{role} 金额小数位与币种不符")
             values = [it.quantity, kg, it.unit_price, formula]
         for col, value in zip(cols, values, strict=True):
             _expect(ws, col, row, value)
@@ -101,11 +103,19 @@ def _check_sheet(ws, role, model, basis, lines, summary):
         ]
     else:
         values = [f"=SUM({c}{first}:{c}{end})" for c in cols]
+        if ws[f"{cols[3]}{row}"].number_format != basis.spec.amount_format:
+            raise ValueError(f"{role} 合计精度与币种不符")
         values[2] = basis.currency
         if role == "pi":
             values[0] = None
     for col, value in zip(cols, values, strict=True):
         _expect(ws, col, row, value)
+    if role == "ci":
+        from ..writers.ci_writer import amount_to_words
+        total = sum(item_amount(basis,it,effective_weight_kg(it)) for it in model.items)
+        pending = not total and any(i.unit_price is None for i in model.items)
+        words = "(PRICES TO BE CONFIRMED)" if pending else amount_to_words(total, basis.currency) + "."
+        _expect(ws, "A", row+1, "SAY: " + words)
     for r in range(row + 1, ws.max_row + 1):
         if any(
             ws[f"{c}{r}"].data_type in {"n", "f"} and ws[f"{c}{r}"].value is not None for c in cols

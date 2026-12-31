@@ -157,7 +157,7 @@ class PIWriter(BaseWriter):
         qty_label = f"Qty ({unit})"
         qty_fmt = "#,##0" if unit == "pcs" else "#,##0.00####"
         price_label = f"Unit Price\n({basis.label})"
-        price_fmt = "#,##0.00########"
+        price_fmt = basis.spec.price_format
         from openpyxl.styles import PatternFill
         hdr_fill = PatternFill("solid", fgColor="1F3864")
         hdr_font = _fnt(CALIBRI, 10, bold=True, color="FFFFFF")
@@ -251,7 +251,7 @@ class PIWriter(BaseWriter):
             _sc(ws, R, 15, value=formula, formula=True,
                 font=_fnt(CALIBRI, 11), align=_aln("right"),
                 border=_brd(left="thin"),
-                num_fmt="#,##0.00")
+                num_fmt=basis.spec.amount_format)
 
             ws.row_dimensions[R].height = _wrapped_height(
                 ws, item.description, 1, 11, font_size=10, min_pts=15)
@@ -275,7 +275,7 @@ class PIWriter(BaseWriter):
             border=tblr)
         _sc(ws, R, 15, value=f"=SUM(O{DATA_START}:O{DATA_END})", formula=True,
             font=_fnt(CALIBRI, 10, bold=True), align=_aln("right"),
-            border=tbl, num_fmt="#,##0.00")
+            border=tbl, num_fmt=basis.spec.amount_format)
         _rh(ws, R, 15)
         R += 1
 

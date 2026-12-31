@@ -1,13 +1,11 @@
 """Single pricing contract for quote review, invoice values and workbook formulas."""
 import re
 from dataclasses import dataclass
-from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation
 from enum import Enum
 from unicodedata import normalize
 
-
-class PricingError(ValueError):
-    """Unrecognized or conflicting pricing data."""
+from .currencies import CURRENCIES, CURRENCY_NAMES, PricingError, currency_spec
 
 
 class PricingMode(Enum):
@@ -40,6 +38,10 @@ class PricingMode(Enum):
 class PriceBasis:
     currency: str
     mode: PricingMode
+
+    @property
+    def spec(self):
+        return currency_spec(self.currency)
 
     @property
     def label(self):
@@ -76,7 +78,7 @@ def parse_price_unit(price_unit: str | None, *, currency: str | None = None) -> 
         raise PricingError(f"币种或计价单位缺失／无法识别：{price_unit!r}")
     if expected and ccy != expected:
         raise PricingError(f"计价币种 {ccy} 与单据币种 {expected} 不一致")
-    return PriceBasis(ccy, mode)
+    return PriceBasis(currency_spec(ccy).code, mode)
 
 
 def _decimal(value, field):
@@ -90,7 +92,7 @@ def _decimal(value, field):
 
 
 def line_amount(basis: PriceBasis, quantity, weight_kg, unit_price, *, unit=None) -> Decimal:
-    """Round each line to 2 decimals (the invoice template's precision), then sum."""
+    """Round each line to the transaction currency's precision, then sum."""
     weight = basis.mode.by_weight
     number = _decimal(weight_kg if weight else quantity, "计价重量 (kg)" if weight else "数量")
     if weight:
@@ -105,9 +107,7 @@ def line_amount(basis: PriceBasis, quantity, weight_kg, unit_price, *, unit=None
         raise PricingError("按件计价时件数须为整数")
     price = _decimal(unit_price, "单价")
     try:
-        return (number * price / basis.mode.divisor).quantize(
-            Decimal("0.01"), rounding=ROUND_HALF_UP
-        )
+        return basis.spec.money(number * price / basis.mode.divisor)
     except InvalidOperation:
         raise PricingError("金额超出可计算范围") from None
 
@@ -121,10 +121,11 @@ def compute_amount(price_unit, quantity, weight_kg, unit_price, *, unit=None) ->
 
 def amount_formula(price_unit, *, qty_cell: str, weight_cell: str, price_cell: str) -> str:
     """Use the same basis, divisor and line rounding as Python."""
-    mode = price_unit.mode if isinstance(price_unit, PriceBasis) else parse_price_unit(price_unit).mode
+    basis = price_unit if isinstance(price_unit, PriceBasis) else parse_price_unit(price_unit)
+    mode = basis.mode
     source = weight_cell if mode.by_weight else qty_cell
     divisor = f"/{mode.divisor}" if mode.divisor != 1 else ""
-    return f"=ROUND({source}{divisor}*{price_cell},2)"
+    return f"=ROUND({source}{divisor}*{price_cell},{basis.spec.digits})"
 
 
 def document_basis(price_unit, currency, items) -> PriceBasis:
@@ -147,7 +148,7 @@ def invoice_quantity_unit(items, requested=None):
 
 def item_amount(basis, item, weight_kg):
     if item.unit_price is None:
-        return Decimal("0.00")
+        return basis.spec.money(0)
     try:
         if not basis.mode.by_weight and (item.unit or "").strip().lower() not in {
             "pc", "pcs", "piece", "pieces", "ea", "each", "件",
@@ -169,15 +170,7 @@ def pricing_weight_header(header):
     ))
 
 
-_CURRENCY_NAMES = {
-    "美元": "USD", "欧元": "EUR", "人民币": "CNY", "英镑": "GBP",
-    "日元": "JPY", "港币": "HKD", "卢布": "RUB",
-}
-# Disambiguate common lowercase currency codes from words such as "due".
-_CURRENCY_CODES = set("USD EUR CNY GBP JPY HKD RUB CAD AUD NZD CHF SGD KRW INR "
-                      "AED SAR THB VND IDR MYR MXN BRL TRY PLN SEK DKK NOK ZAR "
-                      "TWD PHP CZK HUF EGP KZT RON UAH BHD KWD OMR QAR".split())
-_CURRENCY = r"[A-Za-z]{3}\b|" + "|".join(_CURRENCY_NAMES)
+_CURRENCY = r"[A-Za-z]{3}\b|" + "|".join(CURRENCY_NAMES)
 _CURRENCY_CLAUSE = re.compile(
     r"(?i:\b(?:(?:quoted|priced|invoiced|billed|payable|paid|settled|denominated|"
     r"T/T|L/C|payment|settlement|quotation|quote|invoice)\s+in\s+|"
@@ -192,10 +185,12 @@ def check_terms_currency(terms, basis):
     text = " ".join(str(terms.get(key) or "") for key in ("delivery", "payment"))
     text = normalize("NFKC", text)
     # ASCII boundaries also recognize codes next to Chinese text, e.g. 以USD结算.
-    named = _CURRENCY_CODES.intersection(re.findall(r"(?a:\b[A-Z]{3}\b)", text))
+    named = set(CURRENCIES).intersection(re.findall(r"(?a:\b[A-Z]{3}\b)", text))
+    if re.search(r"(?ai:\bRMB\b)", text):
+        named.add("CNY")
     if re.search(r"(?ai:\bUS\$)", text):
         named.add("USD")
-    named.update(code for name, code in _CURRENCY_NAMES.items() if name in text)
+    named.update(code for name, code in CURRENCY_NAMES.items() if name in text)
     # Explicit currency labels also allow lower-case codes (e.g. settlement currency is usd).
     for clause in _CURRENCY_CLAUSE.finditer(text):
         tail = clause.string[clause.end():]
@@ -203,9 +198,13 @@ def check_terms_currency(terms, basis):
         if not values:
             continue
         for value in re.findall(_CURRENCY, values[0]):
-            code = _CURRENCY_NAMES.get(value, value.upper())
-            if code in _CURRENCY_CODES:
+            code = CURRENCY_NAMES.get(value, value.upper())
+            if code == "RMB":
+                code = "CNY"
+            if code in CURRENCIES:
                 named.add(code)
+            elif value.isupper() or "currency" in clause[0].lower():
+                raise PricingError(f"条款含未支持的币种 {value}")
     conflicting = sorted(named - {basis.currency})
     if conflicting:
         raise PricingError(

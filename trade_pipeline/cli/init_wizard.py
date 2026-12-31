@@ -10,6 +10,7 @@ Usage:
 import yaml
 from pathlib import Path
 
+from trade_pipeline.models.currencies import CURRENCIES
 from trade_pipeline.paths import config_path as _config_path
 
 
@@ -28,7 +29,7 @@ TRADE_TERMS_OPTIONS = {
     "5": ("CFR", "Cost and Freight — seller pays shipping, buyer handles insurance"),
 }
 
-CURRENCY_OPTIONS = {"1": "USD", "2": "CNY", "3": "EUR"}
+CURRENCY_OPTIONS = {str(i): code for i, code in enumerate(CURRENCIES, 1)}
 
 
 def _ask(prompt: str, default: str = "") -> str:
@@ -46,6 +47,16 @@ def _ask_choice(prompt: str, options: dict, default: str = "1") -> str:
             print(f"    {k}. {v}")
     choice = input(f"  Enter choice [{default}]: ").strip()
     return choice if choice in options else default
+
+
+def _ask_currency():
+    print("Currencies:", " ".join(f"{k}={c}" for k,c in CURRENCY_OPTIONS.items()))
+    while True:
+        choice = input("Default currency (code or number) [USD]: ").strip().upper() or "USD"
+        currency = CURRENCY_OPTIONS.get(choice, choice)
+        if currency in CURRENCIES:
+            return currency
+        print("Unsupported currency. Enter a listed code or number.")
 
 
 def _make_seller_id(name_en: str) -> str:
@@ -93,8 +104,7 @@ def run_init():
     terms_choice = _ask_choice("Default trade terms:", TRADE_TERMS_OPTIONS, "1")
     terms_name = TRADE_TERMS_OPTIONS[terms_choice][0]
 
-    currency_choice = _ask_choice("Default currency:", CURRENCY_OPTIONS, "1")
-    currency = CURRENCY_OPTIONS[currency_choice]
+    currency = _ask_currency()
 
     port = _ask("Default port of loading", "QINGDAO,CHINA")
     # 业务时区：决定单据上印的日期。不填则跟着运行机器的时区走——
