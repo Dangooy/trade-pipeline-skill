@@ -8,6 +8,7 @@ from openpyxl import load_workbook
 from openpyxl.utils import column_index_from_string
 
 from ..models.amounts import PricingError
+from .rfq_parts import check_parts, check_weight, require
 from ..extractors.excel_extractor import MAX_ROWS
 
 
@@ -240,16 +241,44 @@ def verify(data, plan, items):
         ws = book[plan["sheet"]]
         seen = set()
         headers = {}
+        cursor = 0
+        totals = set()
         for b in plan["blocks"]:
+            begin = cursor
             for start, end in b["rows"]:
                 for n in range(start, end + 1):
-                    if n in seen or len(seen) >= len(items):
-                        raise PricingError("重复或缺失明细")
-                    _check(ws, b, n, items[len(seen)], headers)
+                    require(
+                        n not in seen and n not in totals and cursor < len(items), "重复或缺失明细"
+                    )
+                    if b.get("op") == "parts":
+                        count = b["parts"]
+                        require(
+                            all(
+                                c.value is None
+                                or c.column_letter == b["column"]
+                                or not str(c.value).strip()
+                                for c in ws[n]
+                            ),
+                            f"第 {n} 行还有其他列，单格模式无法确认完整性",
+                        )
+                        check_parts(
+                            _value(ws, b["column"] + str(n)), n, b, items[cursor : cursor + count]
+                        )
+                        cursor += count
+                    else:
+                        if b.get("op") != "kg_total":
+                            _check(ws, b, n, items[cursor], headers)
+                        cursor += 1
                     seen.add(n)
-        if not seen or len(seen) != len(items):
-            raise PricingError("输出条数不一致")
-        reserved = _reserved_tail(ws, plan["blocks"], seen)
+            if b.get("op") == "kg_total":
+                totals.add(check_weight(ws, b, items[begin:cursor], _value))
+        require(seen and cursor == len(items), "输出条数不一致")
+        reserved = (
+            set()
+            if any("op" in b for b in plan["blocks"])
+            else _reserved_tail(ws, plan["blocks"], seen)
+        )
+        part_columns = {b["column"] for b in plan["blocks"] if b.get("op") == "parts"}
         ignored = []
         for row in ws.iter_rows():
             n = row[0].row
@@ -262,6 +291,17 @@ def verify(data, plan, items):
             if n in reserved:
                 continue
             for c in cells:
+                if c.column_letter in part_columns and re.search(
+                    r"\d\s*(?:pcs?|pieces?|шт|件|kg|对)", str(c.value), re.I
+                ):
+                    raise PricingError(f"未映射的可能片段 {c.coordinate}")
+                if n in totals and any(
+                    b.get("op") == "kg_total"
+                    and b["rows"][0][1] + 1 == n
+                    and b["quantity"] == c.column_letter
+                    for b in plan["blocks"]
+                ):
+                    continue
                 if re.fullmatch(
                     r"(?:FOB\s+)?(?:unit\s+)?price\s*/\s*1000\s*pcs", str(c.value).strip(), re.I
                 ):
@@ -270,7 +310,7 @@ def verify(data, plan, items):
                     c.data_type in {"n", "f"}
                     or re.fullmatch(r"\s*[\d,. ]+\s*", str(c.value))
                     or re.search(
-                        r"\d\s*(?:万\s*)?(?:pcs?|pieces?|件|个|片|只|支|对|公斤|kg)\s*$",
+                        r"\d\s*(?:万\s*)?(?:pcs?|pieces?|шт|件|个|片|只|支|对|公斤|kg)\s*$",
                         str(c.value),
                         re.I,
                     )
@@ -288,6 +328,7 @@ def verify(data, plan, items):
             review="请核对未映射行、其他表、单位与商品语义",
             skipped_rows=ignored,
             reserved_and_total_rows=sorted(reserved),
+            verified_weight_totals=sorted(totals),
             items=items,
         )
     finally:

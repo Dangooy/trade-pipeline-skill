@@ -12,6 +12,7 @@ from openpyxl.utils import column_index_from_string
 
 from ..extractors.excel_extractor import MAX_ROWS, _check_file_size
 from ..models.amounts import PricingError
+from .rfq_parts import parts, kg_number, require
 
 
 def snapshot(path):
@@ -46,6 +47,8 @@ def outline(path):
             sha256=digest,
             sheet_count=len(book.worksheets),
             sheets=sheets,
+            plan_version=2,
+            operations=["columns", "parts", "kg_total", "pause"],
             notice="仅展示前 20 表、12 行、24 列的截断样本。请查看完整原表。",
         )
     finally:
@@ -91,7 +94,9 @@ def _extract(ws, block, n):
         raise PricingError("缺少指定列")
     desc = _text(ws.cell(n, description))
     raw = _text(ws.cell(n, quantity))
-    if quantity == description:
+    if block.get("op") == "kg_total":
+        raw = str(kg_number(raw))
+    elif quantity == description:
         match = re.fullmatch(r"(.+?)\s+(\d+)\s*(?:pcs?|pieces?|шт\.?|件)", raw, re.I)
         if not match:
             raise PricingError(f"第 {n} 行没有明确的行末件数，请核实数量、千分位和件/对")
@@ -128,15 +133,36 @@ def execute(path, plan_file):
     plan = json.loads(Path(plan_file).read_text(encoding="utf-8-sig"), object_pairs_hook=_unique)
     if (
         not isinstance(plan, dict)
-        or set(plan) != {"sha256", "sheet", "blocks"}
+        or set(plan)
+        not in ({"sha256", "sheet", "blocks"}, {"sha256", "sheet", "blocks", "version"})
+        or ("version" in plan and (type(plan["version"]) is not int or plan["version"] != 2))
+        or not isinstance(plan["sheet"], str)
         or plan["sha256"] != digest
     ):
         raise PricingError("映射与源文件不符，请重新生成")
     blocks = plan["blocks"]
+    if (
+        plan.get("version") == 2
+        and isinstance(blocks, list)
+        and len(blocks) == 1
+        and isinstance(blocks[0], dict)
+        and set(blocks[0]) == {"pause"}
+    ):
+        reasons = {
+            "unit": "计量单位未确认",
+            "missing": "缺采购数量",
+            "pack": "只有包装或计价量",
+            "conflict": "证据冲突或明细不全",
+        }
+        reason = blocks[0]["pause"]
+        if isinstance(reason, str) and reason in reasons:
+            raise PricingError("AI 请求复核，" + reasons[reason])
+        raise PricingError("未知暂停原因")
     if not isinstance(blocks, list) or not 1 <= len(blocks) <= 500:
         raise PricingError("映射分组数量无效")
     book = load_workbook(BytesIO(data), data_only=False)
     try:
+        require(plan["sheet"] in book.sheetnames, "指定的工作表不存在")
         ws = book[plan["sheet"]]
         if ws.sheet_state != "visible" or ws.max_row > MAX_ROWS or ws.max_column > 256:
             raise PricingError("请核对隐藏表或过大工作表")
@@ -144,6 +170,41 @@ def execute(path, plan_file):
         last = 0
         limit = ws.max_row
         for b in blocks:
+            require(isinstance(b, dict), "无效映射")
+            if "op" in b:
+                require(plan.get("version") == 2, "新操作必须声明 version 2")
+                if b["op"] == "parts":
+                    require(
+                        set(b) <= {"rows", "op", "column", "parts", "separator", "grouping"}
+                        and type(b.get("parts")) is int
+                        and 1 <= b["parts"] <= 32
+                        and b.get("separator", "keep") in ("trim", "keep")
+                        and b.get("grouping", "none") in ("none", "space"),
+                        "片段映射参数错误",
+                    )
+                    col = _column(b.get("column"))
+                    require(col <= ws.max_column, "片段列越界")
+                    for n in _rows(b, limit):
+                        require(n > last, "片段行次序或覆盖冲突")
+                        text = _text(ws.cell(n, col))
+                        items.extend(parts(text, n, b))
+                        last = n
+                    continue
+                require(
+                    b["op"] == "kg_total"
+                    and set(b) == {"op", "quantity", "description", "unit", "header", "rows"}
+                    and b["unit"] == "kgs"
+                    and b["quantity"] != b["description"]
+                    and isinstance(b["rows"], list)
+                    and len(b["rows"]) == 1
+                    and type(b["header"]) is int,
+                    "公斤合计映射参数错误",
+                )
+                for n in _rows(b, limit):
+                    require(n > last and 1 <= b["header"] < n and n < limit, "明细、表头或合计越界")
+                    items.append(_extract(ws, b, n))
+                    last = n
+                continue
             required = {"rows", "description", "quantity", "unit"}
             if not isinstance(b, dict) or not required <= set(b) <= required | {
                 "header",
@@ -154,8 +215,20 @@ def execute(path, plan_file):
                 raise PricingError("禁止额外字段、直接填值或可执行表达式")
             if b["unit"] not in ("pcs", "kgs", "tons", "pairs"):
                 raise PricingError("未支持的数量单位")
-            if "context" in b and not re.fullmatch(r"[A-Z]{1,3}[1-9]\d{0,3}", b["context"]):
+            if "context" in b and (
+                not isinstance(b["context"], str)
+                or not re.fullmatch(r"[A-Z]{1,3}[1-9]\d{0,3}", b["context"])
+            ):
                 raise PricingError("分组来源必须是单个单元格")
+            if "unit_column" in b:
+                require(_column(b["unit_column"]) <= ws.max_column, "单位列越界")
+            if "multiply" in b:
+                require(
+                    isinstance(b["multiply"], list)
+                    and len(b["multiply"]) == 2
+                    and all(isinstance(v, str) for v in b["multiply"]),
+                    "乘数映射无效",
+                )
             for n in _rows(b, limit):
                 if n <= last:
                     raise PricingError("明细重复或未按源表顺序排列")

@@ -1,0 +1,125 @@
+"""Differential and negative tests using synthetic data only."""
+
+import itertools
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import time
+
+from openpyxl import Workbook
+import pytest
+
+from trade_pipeline.understanding.rfq_mapping import execute, outline
+from trade_pipeline.understanding.rfq_parts import validate_spans
+from trade_pipeline.understanding.rfq_verify import verify
+from trade_pipeline.models.amounts import PricingError
+
+
+def run(tmp_path, rows, block):
+    path = tmp_path / "s.xlsx"
+    plan = tmp_path / "p.json"
+    book = Workbook()
+    for row in rows:
+        book.active.append(row)
+    book.save(path)
+    obj = dict(version=2, sheet="Sheet", sha256=outline(path)["sha256"], blocks=[block])
+    plan.write_text(json.dumps(obj))
+    return execute(path, plan), obj, path.read_bytes()
+
+
+def inline(n=1, **opts):
+    return dict(op="parts", parts=n, column="A", rows=[[1, 1]], **opts)
+
+
+def test_segments(tmp_path):
+    text = "Washer M5 — 3 456 pcs. 螺母 M8 -89件"
+    result, plan, data = run(tmp_path, [[text]], inline(2, grouping="space", separator="trim"))
+    items = result["items"]
+    assert result["review_only"] and [i["quantity"] for i in items] == [3456, 89]
+    assert items[1]["description_raw"] == "螺母 M8"
+    assert "".join(text[slice(*i["span"])] for i in items) == text
+    for field, value in [
+        ("quantity", 8),
+        ("span", [2, len(text)]),
+        ("quantity_span", [2, 4]),
+        ("part", 3),
+    ]:
+        with pytest.raises(PricingError):
+            verify(data, plan, [items[0], {**items[1], field: value}])
+
+
+@pytest.mark.parametrize(
+    "text,block",
+    [
+        ("M8 6 pcs M9 8pcs", inline()),
+        ("A 15 pcs 9kg", inline()),
+        ("A 2 pcs 8 pairs", inline(2)),
+        ("M8 1,000 pcs", inline()),
+        ("M6 12.55pcs", inline()),
+        ("M8 3 450 pcs", inline()),
+        ("M8 12pcs", inline(2)),
+        ("M8 12pcs", inline(True)),
+        ("M8 12pcs", inline(literal=2)),
+        ("M8 MOQ 18pcs", inline()),
+        ("M8 12piecesт", inline()),
+        ("M5 2 pcs", {"pause": "unit"}),
+        ("DIN 125 420 pcs", inline(grouping="space")),
+        ("M8 12 pcs", {"pause": "unknown"}),
+    ],
+)
+def test_decline(tmp_path, text, block):
+    with pytest.raises(PricingError):
+        run(tmp_path, [[text]], block)
+
+
+def test_omission(tmp_path):
+    with pytest.raises(PricingError):
+        run(tmp_path, [["A 3 pcs"], ["B 9 шт. C 15 шт."]], inline())
+
+
+def test_total(tmp_path):
+    block = dict(op="kg_total", description="A", quantity="B", header=1, rows=[[2, 3]], unit="kgs")
+    rows = [["Type", "需求重量（kg）"], ["M8", "500 kg"], ["M9", "1,200 kg"], ["合计", "1,700 kg"]]
+    result, plan, data = run(tmp_path, rows, block)
+    assert result["items"][1]["quantity"] == 1200 and result["verified_weight_totals"] == [4]
+    result["items"][1]["quantity"] = 12
+    with pytest.raises(PricingError):
+        verify(data, plan, result["items"])
+    for x, y in [
+        ("500 kg", "1,800 kg"),
+        ("1,000 kg", "2,200 kg"),
+        ("2 kg", "=SUM(B2:B3)"),
+        ("2 pieces", "1,202 kg"),
+    ]:
+        with pytest.raises(PricingError):
+            run(tmp_path, [rows[0], ["M8", x], rows[2], ["Total", y]], block)
+
+
+def test_rust_parity(tmp_path, capsys):
+    rustc = shutil.which("rustc")
+    if not rustc:
+        pytest.skip("rustc not available for optional experiment")
+    binary = tmp_path / "spans"
+    source = Path(__file__).resolve().parents[1] / "experiments" / "rfq_spans.rs"
+    subprocess.run([rustc, "--edition=2021", "-O", str(source), "-o", str(binary)], check=True)
+    cases = list(itertools.product(range(5), repeat=5))
+    payload = "".join(" ".join(map(str, t)) + "\n" for t in cases)
+    start = time.perf_counter()
+    expected = [str(int(validate_spans(n, [(a, b), (c, d)]))) for n, a, b, c, d in cases]
+    middle = time.perf_counter()
+    output = subprocess.run(
+        [str(binary)], text=True, input=payload, capture_output=True, check=True
+    )
+    end = time.perf_counter()
+    assert output.stdout.splitlines() == expected
+    assert expected.count("1") == 10
+    with capsys.disabled():
+        print(
+            f"Span parity cases={len(cases)} python_inprocess_ms={(middle - start) * 1000:.2f} rust_cli_ms={(end - middle) * 1000:.2f}"
+        )
+
+
+def test_extra_column(tmp_path):
+    with pytest.raises(PricingError):
+        run(tmp_path, [["A 4 pcs", "B 2 pcs"]], inline())
