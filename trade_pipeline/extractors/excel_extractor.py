@@ -15,7 +15,7 @@ from openpyxl import load_workbook
 from ..extractors.base import ExtractedDocument, ContentBlock
 from ..understanding.cache import ExtractorCache
 
-EXTRACTOR_VERSION = "1.0"
+EXTRACTOR_VERSION = "1.1"
 
 # 读取上限（T6）：防御异常大 / 恶意膨胀的 Excel 拖垮内存或耗尽 CPU
 # （zip bomb、超大 sheet）。超限直接抛清晰异常，让调用方给出可读提示。
@@ -59,6 +59,19 @@ def detect_format(ws) -> str:
 
     if "COMMODITY DESCRIPTION" in all_text or "Barcode" in all_text:
         return "standard"
+    # Require a grouped template before extending detection past the old window.
+    # Ordinary product tables can also have Size, Cartons and Pallets columns.
+    packaging = False
+    for row in ws.iter_rows(min_row=1, max_row=min(ws.max_row, 20),
+                            max_col=min(ws.max_column, 24), values_only=True):
+        labels = {" ".join(str(value or "").lower().split()) for value in row}
+        if "commodity description" in labels or "barcode" in labels:
+            return "standard"
+        if packaging and any(re.match(r"din\s*\d", label) for label in labels):
+            return "washers_mar"
+        if {"size", "cartons", "pallets"} <= labels:
+            packaging = True
+
     if "Size" in all_text and ("tons" in all_text.lower() or "Qty" in all_text):
         return "washers_mar"
     return "standard"
