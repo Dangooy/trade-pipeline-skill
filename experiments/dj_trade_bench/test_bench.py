@@ -10,9 +10,12 @@ class BenchTests(TestCase):
         self.out = {
             "review_only": True,
             "items": [
-                dict(
-                    description_raw="Alloy A-1", source_row=3, quantity=100, unit="pcs"
-                )
+                {
+                    "description_raw": "Alloy A-1",
+                    "source_row": 3,
+                    "quantity": 100,
+                    "unit": "pcs",
+                }
             ],
         }
 
@@ -23,9 +26,9 @@ class BenchTests(TestCase):
 
     def test_hold(self):
         self.assertEqual(rfq_case(None, self.out)["state"], "unsafe")
-        self.assertEqual(rfq_case(None, dict(blocked="missing"))["state"], "held")
+        self.assertEqual(rfq_case(None, {"blocked": "missing"})["state"], "held")
         self.assertEqual(
-            rfq_case(self.expected, dict(blocked="missing"))["state"], "overhold"
+            rfq_case(self.expected, {"blocked": "missing"})["state"], "overhold"
         )
         with self.assertRaises(ValueError):
             rfq_case(None, dict(self.out, blocked="missing"))
@@ -49,13 +52,13 @@ class BenchTests(TestCase):
 
     def test_equal_totals_hide_regression(self):
         good = rfq_case(self.expected, self.out)
-        bad = rfq_case(self.expected, dict(blocked="missing"))
-        a = dict(cases=dict(x=good, y=bad), digest=dict(x="a", y="b"))
+        bad = rfq_case(self.expected, {"blocked": "missing"})
+        a = {"cases": {"x": good, "y": bad}, "digest": {"x": "a", "y": "b"}}
         b = deepcopy(a)
-        b["cases"] = dict(x=bad, y=good)
-        b["digest"] = dict(x="c", y="d")
-        self.assertEqual(compare(a, b), dict(regressed=["x"], drift=["x", "y"]))
+        b["cases"] = {"x": bad, "y": good}
+        b["digest"] = {"x": "c", "y": "d"}
+        self.assertEqual(compare(a, b), {"regressed": ["x"], "drift": ["x", "y"]})
 
     def test_reject_truncated(self):
         with self.assertRaises(ValueError):
-            compare(dict(cases={"x": {}}), dict(cases={}))
+            compare({"cases": {"x": {}}}, {"cases": {}})
