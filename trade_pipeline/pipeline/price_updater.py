@@ -114,6 +114,14 @@ def _update_from_sheet(model, ws):
             f"{sorted(orphan_excel)}"
         )
 
+    meta = getattr(model, "meta", None)
+    if getattr(meta, "rfq_evidence", None) is not None or getattr(meta, "parser_model", None) == "verified_mapping_v1":
+        from .review_quote import check_mapped_rows
+        try:
+            check_mapped_rows(model, ws, uuid_to_row)
+        except (ValueError, KeyError, TypeError) as exc:
+            raise PriceUpdateError(f"映射报价复核失败：{exc}") from exc
+
     # 读取单价并回写到 model
     pending = []
     for uid, row_num in uuid_to_row.items():

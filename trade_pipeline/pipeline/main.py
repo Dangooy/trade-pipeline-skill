@@ -1115,6 +1115,9 @@ def main():
     mode.add_argument("--rfq-window", help="查看工作表指定区域，例如 1!A13:X52")
     mode.add_argument("--rfq-outline", action="store_true", help="查看本地表头样本与文件摘要")
     mode.add_argument("--rfq-plan", help="按宿主提出的本地 JSON 映射核对，只能用于预览")
+    mode.add_argument("--prepare-quote", help="核对 JSON 映射并在本机保存待复核快照")
+    mode.add_argument("--quote-from-review", help="按已核准的本机快照摘要生成待填价报价单")
+    parser.add_argument("--price-unit", help="本单明确计价口径，例如 EUR/MPCS")
     parser.add_argument("--review-rfq", action="store_true",
                         help="仅在本地解析并显示询价明细，不读客户配置、不写文件")
     parser.add_argument("--input", help="询价单 Excel 路径")
@@ -1143,6 +1146,17 @@ def main():
                         help="完全跳过生成前检查（兼容旧流程）")
     args = parser.parse_args()
 
+    if args.prepare_quote is not None or args.quote_from_review is not None:
+        from trade_pipeline.pipeline.review_quote import dispatch
+        try:
+            result = dispatch(args, parser)
+        except Exception as exc:
+            print(f"映射报价暂停：{exc}", file=sys.stderr)
+            sys.exit(1)
+        print(json.dumps(result, ensure_ascii=False))
+        return
+    if args.price_unit is not None:
+        parser.error("--price-unit 仅用于 --quote-from-review")
     if args.expected_header is not None and not args.rfq_plan:
         parser.error("--expected-header 必须配合 --rfq-plan 对照原表")
     if args.expected_unit is not None and (not args.review_rfq or args.rfq_outline or args.rfq_window is not None):

@@ -24,8 +24,8 @@ class OrderInfo:
     pi_number: str
     ci_number: str
     date: str
-    currency: str       # "CNY" | "USD"
-    price_unit: str     # "CNY/MPCS" | "USD/TON"
+    currency: str       # Three-letter code, e.g. CNY, USD, EUR or RUB
+    price_unit: str     # Currency + PC, MPCS, KG or TON
     bl_number: str | None = None
     lc_number: str | None = None
     vessel: str | None = None
@@ -114,6 +114,7 @@ class OrderMeta:
     parser_notes: str = ""
     review_status: str = "clean"
     review_file: str | None = None
+    rfq_evidence: dict | None = None
 
 
 @dataclass

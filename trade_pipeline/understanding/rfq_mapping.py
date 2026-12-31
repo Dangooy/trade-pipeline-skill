@@ -129,12 +129,19 @@ def _extract(ws, block, n):
 
 def execute(path, plan_file, *, expected_unit=None, expected_header=None):
     """Only a verified preview can leave this function, never an OrderModel."""
+    return verified_mapping(path, plan_file, expected_unit=expected_unit,
+                            expected_header=expected_header)["preview"]
+
+
+def verified_mapping(path, plan_file, *, expected_unit, expected_header):
+    """Bind evidence to exactly the bytes checked, including the mapping and task."""
     from .rfq_verify import verify, check_requested_unit
 
     data, digest = snapshot(path)
     if Path(plan_file).stat().st_size > 256000:
         raise PricingError("映射过大")
-    plan = json.loads(Path(plan_file).read_text(encoding="utf-8-sig"), object_pairs_hook=_unique)
+    raw = Path(plan_file).read_bytes()
+    plan = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_unique)
     if (
         not isinstance(plan, dict)
         or set(plan)
@@ -269,8 +276,13 @@ def execute(path, plan_file, *, expected_unit=None, expected_header=None):
         raise PricingError(
             f"单格文本 {text_rows} 行，{len(failed_parts)} 行待核对。{details}。未放行整单"
         )
-    return check_requested_unit(
+    preview = check_requested_unit(
         verify(data, plan, items, expected_header=expected_header), expected_unit
+    )
+    return dict(
+        source_sha256=digest, plan_sha256=hashlib.sha256(raw).hexdigest(),
+        expected_unit=expected_unit, expected_header=expected_header,
+        blocks=blocks, preview=preview,
     )
 
 

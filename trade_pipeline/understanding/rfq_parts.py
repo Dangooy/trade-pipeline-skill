@@ -248,6 +248,25 @@ def group_evidence(ws, block, read):
                 unresolved.append((desc + str(n), "标准号无明细佐证"))
         elif size:
             require(re.search(r"M ?" + size[1] + r"(?![\d.,])", sample), f"第 {n} 行尺寸无明细佐证")
+        elif normalized == "FINE" or (
+            hardness := re.fullmatch(r"(DIN|ISO) (\d{3,6}) (\d{2,4}) ?HV", normalized)
+        ):
+            # Accept a literal label only. Do not infer a pitch or a hardness.
+            require(len(labels) == 1 and min(lines) == n + 1, "请将特性分组分块核对")
+            for detail in sorted(lines):
+                text = " ".join(read(ws, desc + str(detail)).upper().replace("М", "M").split())
+                if normalized == "FINE":
+                    require(
+                        re.search(r"\bM ?[1-9]\d{0,2} *[XХ×] *\d+(?:[,.]\d+)?(?![\d.,])", text),
+                        f"第 {detail} 行缺少显式螺距，无法确认 FINE 分组",
+                    )
+                else:
+                    standard, number, hv = hardness.groups()
+                    require(
+                        re.search(rf"\b{standard} *{number}(?![\d-])", text)
+                        and re.search(rf"(?<![\d.,]){hv} *HV\b", text),
+                        f"第 {detail} 行标准或硬度与分组不符",
+                    )
         elif normalized.startswith("GR "):
             grade = normalized[3:]
             require(

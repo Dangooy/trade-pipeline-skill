@@ -221,6 +221,10 @@ class QuoteWriter(BaseWriter):
                     c.number_format = "#,##0"
                 elif col_i in (6, 7):
                     c.number_format = "#,##0.00"
+                if (col_i in (5, 7) and has_weight and getattr(getattr(model, "meta", None), "rfq_evidence", None)
+                        and isinstance(v, float) and not v.is_integer()):
+                    # Preserve fractional mass in mapped quotes, including tonnes.
+                    c.number_format = "General"
                 if col_i == 6:
                     c.fill = _fill("FFFBE6")
                     c.border = Border(
