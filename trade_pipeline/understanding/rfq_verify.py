@@ -339,3 +339,18 @@ def verify(data, plan, items):
         )
     finally:
         book.close()
+
+
+def check_requested_unit(preview, expected_unit):
+    """Caller context is independent of the model's choice of column and unit."""
+    if expected_unit is None:
+        return preview
+    require(expected_unit in ("pcs", "kgs", "pairs", "tons"), "未支持的任务单位")
+    require(
+        preview.get("items")
+        and all(
+            i.get("unit") == expected_unit and not i.get("unit_inferred") for i in preview["items"]
+        ),
+        f"与任务要求的 {expected_unit} 不一致或仍有推断单位，请核对",
+    )
+    return preview

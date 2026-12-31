@@ -123,9 +123,9 @@ def _extract(ws, block, n):
     return result
 
 
-def execute(path, plan_file):
+def execute(path, plan_file, *, expected_unit=None):
     """Only a verified preview can leave this function, never an OrderModel."""
-    from .rfq_verify import verify
+    from .rfq_verify import verify, check_requested_unit
 
     data, digest = snapshot(path)
     if Path(plan_file).stat().st_size > 256000:
@@ -239,4 +239,4 @@ def execute(path, plan_file):
                 last = n
     finally:
         book.close()
-    return verify(data, plan, items)
+    return check_requested_unit(verify(data, plan, items), expected_unit)

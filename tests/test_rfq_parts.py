@@ -4,6 +4,7 @@ import itertools
 import json
 from pathlib import Path
 import shutil
+import sys
 import subprocess
 import time
 
@@ -150,3 +151,38 @@ def test_group_evidence(tmp_path):
             run(tmp_path, [rows[0], group, rows[2]], b)
     with pytest.raises(PricingError):
         run(tmp_path, [["Weight", "Item", "Qty pcs"], [8, "DIN 1234", None], rows[2]], b)
+
+
+@pytest.mark.parametrize("unit", ["pcs", "kgs"])
+def test_external_intent(tmp_path, monkeypatch, capsys, unit):
+    from trade_pipeline.pipeline.main import main
+
+    b = dict(header=1, description="A", quantity="B", unit="pcs", rows=[[2, 2]])
+    run(tmp_path, [["Item", "Qty pcs", "Qty kg"], ["Washer", 900, 2]], b)
+    args = [
+        "trade-pipeline",
+        "--review-rfq",
+        "--input",
+        str(tmp_path / "s.xlsx"),
+        "--rfq-plan",
+        str(tmp_path / "p.json"),
+        "--expected-unit",
+        unit,
+    ]
+    monkeypatch.setattr(sys, "argv", args)
+    if unit == "pcs":
+        main()
+        assert json.loads(capsys.readouterr().out)["items"][0]["quantity"] == 900
+    else:
+        with pytest.raises(SystemExit):
+            main()
+        assert not capsys.readouterr().out
+    with pytest.raises(PricingError):
+        run(tmp_path, [["Item", "Qty pcs"], ["Nut", 90]], {**b, "expected_unit": "pcs"})
+
+
+def test_inference_not_evidence():
+    from trade_pipeline.understanding.rfq_verify import check_requested_unit
+
+    with pytest.raises(PricingError):
+        check_requested_unit({"items": [dict(unit="pcs", unit_inferred=True)]}, "pcs")
