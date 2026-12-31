@@ -593,7 +593,7 @@ def test_manual_verification_is_real_separate_and_survives_quote_only_revision(o
     ("CNY per 1,000 PCS", "CNY", 2500, 250, 364, 910, "NINE HUNDRED TEN"),
     ("EUR/KG", "EUR", 2500, 250, .8, 200, "TWO HUNDRED"),
     ("USD/MT", "USD", 2500, 250, 800, 200, "TWO HUNDRED"),
-    ("USD/PC", "USD", 2500, 250, .004002, 10.01, "TEN AND ONE CENTS"),
+    ("USD/PC", "USD", 2500, 250, .004002, 10.01, "TEN AND ONE CENT"),
 ])
 def test_invoice_approval_to_workbook_amount(
     order, monkeypatch, basis, currency, qty, kg, price, total, words,
