@@ -98,6 +98,8 @@ def assemble(
     抛出:
         BuyerMatchError — buyer 匹配失败（硬阻断）
     """
+    if rfq.get("review_only") or rfq.get("format") == "review":
+        raise ValueError("仅供核对的询价明细不能直接组装订单")
     fmt = rfq.get("format", "standard")
     fmt_defaults = config.get("format_defaults", {}).get(fmt, {})
 

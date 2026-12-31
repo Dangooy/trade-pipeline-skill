@@ -139,6 +139,8 @@ def _extract_and_parse(input_path: str, use_llm: bool,
         print("      ⚠ 本次为降级结果：LLM 解析失败，已回退到规则模式，精度可能低于预期，请核对输出")
         print(f"        原因: {rfq.get('_llm_degraded_reason', '未知')}")
 
+    if rfq.get("review_only"):
+        raise PricingError(f"仅限核对，未出单。{rfq['review_reason']}。用 --review-rfq 查看。")
     rfq_path = str(Path(output_dir) / f"{order_no}_rfq.json")
     with open(rfq_path, "w", encoding="utf-8") as f:
         json.dump(rfq, f, ensure_ascii=False, indent=2)
@@ -1029,6 +1031,8 @@ def _stage_price_update(
 
 def main():
     parser = argparse.ArgumentParser(description="trade_pipeline MVP")
+    parser.add_argument("--review-rfq", action="store_true",
+                        help="仅在本地解析并显示询价明细，不读客户配置、不写文件")
     parser.add_argument("--input", help="询价单 Excel 路径")
     parser.add_argument("--order", help="订单号")
     parser.add_argument("--buyer", help="buyer_id (跳过匹配)", default=None)
@@ -1054,6 +1058,28 @@ def main():
     parser.add_argument("--no-precheck", action="store_true",
                         help="完全跳过生成前检查（兼容旧流程）")
     args = parser.parse_args()
+
+    if args.review_rfq:
+        if not args.input or any(value for key, value in vars(args).items()
+                                 if key not in {"input", "review_rfq"}):
+            parser.error("--review-rfq 仅与 --input 配合使用")
+        try:
+            doc = extract(args.input)
+            rfq = parse(doc)
+        except Exception as exc:
+            print(f"询价单需核对：{exc}", file=sys.stderr)
+            sys.exit(1)
+        print(json.dumps({
+            "sheet": doc.meta.get("sheet"),
+            "status": "仅预览，未生成单证",
+            "review": rfq.get("review_reason"),
+            "skipped_rows": rfq.get("skipped_rows", []),
+            "items": [{k: item[k] for k in (
+                "source_row", "quantity_row", "description_raw", "size", "standard",
+                "quantity", "unit", "unit_inferred", "reported_kg") if k in item}
+                for item in rfq["items"]],
+        }, ensure_ascii=False))
+        return
 
     if args.price_update:
         if not args.model:
