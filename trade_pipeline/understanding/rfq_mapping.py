@@ -96,6 +96,10 @@ def _extract(ws, block, n):
     raw = _text(ws.cell(n, quantity))
     if block.get("op") == "kg_total":
         raw = str(kg_number(raw))
+    elif block.get("op") == "piece_text":
+        m = re.fullmatch(r"([1-9][0-9]{0,14})\s+(?:pieces?|pcs)", raw, re.I)
+        require(m, f"第 {n} 行缺少单独的明确件数")
+        raw = m[1]
     elif quantity == description:
         match = re.fullmatch(r"(.+?)\s+(\d+)\s*(?:pcs?|pieces?|шт\.?|件)", raw, re.I)
         if not match:
@@ -175,6 +179,19 @@ def execute(path, plan_file, *, expected_unit=None, expected_header=None):
             require(isinstance(b, dict), "无效映射")
             if "op" in b:
                 require(plan.get("version") == 2, "新操作必须声明 version 2")
+                if b["op"] == "piece_text":
+                    require(
+                        len(blocks) == 1
+                        and set(b) == {"op", "description", "quantity", "rows", "unit"}
+                        and b["unit"] == "pcs"
+                        and b["description"] != b["quantity"],
+                        "无表头件数仅支持独立的品名与件数两列",
+                    )
+                    for n in _rows(b, limit):
+                        require(n > last, "件数行重复或乱序")
+                        items.append(_extract(ws, b, n))
+                        last = n
+                    continue
                 if b["op"] == "parts":
                     require(
                         set(b) <= {"rows", "op", "column", "parts", "separator", "grouping"}

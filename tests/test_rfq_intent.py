@@ -193,3 +193,86 @@ def test_rules_cannot_promote_stock(tmp_path):
     f, _ = fixture(tmp_path, [["Description", "库存数量", "计量单位"], ["M8", 999, "pcs"]])
     with pytest.raises(PricingError):
         parse(extract(str(f)))
+
+
+@pytest.mark.parametrize("bad", ["pcs", "12 pcs", 13, "=B2", "kg", None])
+def test_literal_unit_is_not_a_second_order(tmp_path, bad):
+    block = dict(
+        header=1, description="A", quantity="B", unit="pcs", unit_column="C", rows=[[2, 3]]
+    )
+    f, p = fixture(
+        tmp_path,
+        [["Item", "Total quantity", "PCS"], ["Bolt", 130, "pcs"], ["Nut", 500, bad]],
+        block,
+    )
+    if bad == "pcs":
+        assert execute(f, p)["quantity_headers"][0]["alternatives"] == []
+    else:
+        with pytest.raises(PricingError):
+            execute(f, p)
+
+
+@pytest.mark.parametrize("heading", ["CNY/Kgs", "Previous QTY kgs", "CNY/Kgs Qty kgs"])
+def test_rate_vs_order(tmp_path, heading):
+    f, p = fixture(
+        tmp_path,
+        [["Item", "Qty/Kgs", heading], ["Nut", 20, 10]],
+        dict(header=1, description="A", quantity="B", unit="kgs", rows=[[2, 2]]),
+    )
+    if heading == "CNY/Kgs":
+        assert execute(f, p)["items"][0]["quantity"] == 20
+    else:
+        with pytest.raises(PricingError):
+            execute(f, p)
+
+
+@pytest.mark.parametrize(
+    "total",
+    [
+        ["Total:", 5, 2, 1.5],
+        ["Total:", 4, 2, 1.5],
+        ["Total:", 5, 2, 1.6],
+        ["Total:", 5, 2, "=SUM(D2:D3)"],
+        ["M12", 5, 2, 1.5],
+    ],
+)
+def test_verify_all_summary_measures(tmp_path, total):
+    block = dict(header=1, description="A", quantity="D", unit="tons", rows=[[2, 3]])
+    f, p = fixture(
+        tmp_path,
+        [["Size", "Cartons", "Pallets", "Qty tons"], ["M6", 2, 1, 0.5], ["M8", 3, 1, 1], total],
+        block,
+    )
+    if total == ["Total:", 5, 2, 1.5]:
+        assert execute(f, p)["reserved_and_total_rows"] == [4]
+    else:
+        with pytest.raises(PricingError):
+            execute(f, p)
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        [["Bolt M6", "520 pieces"]],
+        [["Bolt M6", "520 pieces", "pack"]],
+        [["Bolt M6", "520 pieces"], ["Nut", "80 pcs"]],
+        [["MOQ", "520 pcs"]],
+        [["Previous quantity", "520 pcs"]],
+        [["Nut", "5.000 pcs"]],
+        [["Bolt M6", "520 pairs"]],
+        [["Nut", "0 pcs"]],
+        [["Nut", "=520"]],
+        [["Nut", "520 pcs per box"]],
+        [["Nut", "25pcs 520 pcs"]],
+    ],
+)
+def test_headerless_requires_exactly_two_literal_columns(tmp_path, data):
+    block = dict(op="piece_text", description="A", quantity="B", unit="pcs", rows=[[1, 1]])
+    f, p = fixture(tmp_path, data, block)
+    if data == [["Bolt M6", "520 pieces"]]:
+        assert execute(f, p)["items"][0]["quantity"] == 520
+        with pytest.raises(PricingError):
+            execute(f, p, expected_header="Order Qty")
+    else:
+        with pytest.raises(PricingError):
+            execute(f, p)

@@ -32,6 +32,19 @@ def secondary(label):
     return bool(_ROLE.search(normalized(label).replace("_", " ")))
 
 
+def _unit_label(ws, block, cell, read):
+    # A heading like PCS may denote quantities. Require exact literal units in every row.
+    unit = block["unit"]
+    if block.get("unit_column") != cell.column_letter or unit not in ("pcs", "kgs"):
+        return False
+    labels = {"pcs": {"pcs", "pc"}, "kgs": {"kg", "kgs"}}[unit]
+    return normalized(cell.value) in labels and all(
+        normalized(read(ws, cell.column_letter + str(n))) in labels
+        for first, last in block["rows"]
+        for n in range(first, last + 1)
+    )
+
+
 def check_headers(ws, blocks, expected_header, read, unit_of):
     """Look at sibling columns even when the proposed unit is correct."""
     if expected_header is not None and (
@@ -40,15 +53,15 @@ def check_headers(ws, blocks, expected_header, read, unit_of):
         raise PricingError("任务表头不能为空")
     checked = set()
     evidence = []
-    for b in blocks:
+    for index, b in enumerate(blocks):
         h = b.get("header")
-        if b.get("op") == "parts" or b.get("quantity") == b.get("description"):
+        if b.get("op") in ("parts", "piece_text") or b.get("quantity") == b.get("description"):
             if expected_header is not None:
                 raise PricingError("单格明细无法核对独立指定的数量表头")
             continue
         if type(h) is not int or not 1 <= h <= ws.max_row:
             raise PricingError("需提供有效的数量表头行")
-        k = h, b["quantity"], b["unit"]
+        k = h, b["quantity"], b["unit"], index if "unit_column" in b else None
         if k in checked:
             continue
         checked.add(k)
@@ -61,6 +74,10 @@ def check_headers(ws, blocks, expected_header, read, unit_of):
             text = normalized(c.value)
             if text == title:
                 raise PricingError("数量栏同名，须核对本次有效列")
+            if _unit_label(ws, b, c, read) or re.fullmatch(
+                r"(?:cny|usd|eur|rmb)\s*/\s*(?:kgs?|pcs?)", text
+            ):
+                continue
             if _AUX.search(text) or not (_CANDIDATE.search(text) or secondary(text)):
                 continue
             if unit_of(text) in (None, b["unit"]):

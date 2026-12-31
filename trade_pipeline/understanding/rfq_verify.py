@@ -74,7 +74,24 @@ def _check(ws, b, n, item, headers):
         raise PricingError("分组信息不一致")
     if not re.search(r"[^\d\s.,+-]", desc):
         raise PricingError(f"{d} 缺少可辨认的商品描述")
-    if q == d:
+    if b.get("op") == "piece_text":
+        tokens = raw.lower().split()
+        require(
+            len(tokens) == 2
+            and tokens[0].isascii()
+            and tokens[0].isdigit()
+            and tokens[1] in {"pcs", "piece", "pieces"}
+            and unit == "pcs"
+            and not re.search(
+                _BAD
+                + r"|\b(?:per|kit|sample|stock|previous|pairs?)\b|库存|样品|每|上次|历史|[0-9]\s*(?:pcs|件|pieces|kg)",
+                desc,
+                re.I,
+            ),
+            f"{q} 不能确认是本次独立件数",
+        )
+        raw = tokens[0]
+    elif q == d:
         m = re.search(r"\s+([0-9]+)\s*(pcs?|pieces?|шт\.?|件)$", raw, re.I)
         if (
             not m
@@ -189,6 +206,44 @@ def _check(ws, b, n, item, headers):
         item["verified_factors"] = coords
 
 
+def _packing_summary(ws, blocks, seen):
+    """Only a labelled final row with independently summable packing and order columns."""
+    b = blocks[0]
+    h = b.get("header")
+    if not h or any(
+        "op" in x
+        or any(x.get(k) != b.get(k) for k in ("header", "description", "quantity", "unit"))
+        for x in blocks
+    ):
+        return set()
+    last = ws.max_row
+    if max(seen) + 1 != last or len(seen) < 2:
+        return set()
+    d, q = b["description"], b["quantity"]
+    if not re.fullmatch(r"(?:total|合计|总计)[:：]?", str(ws[d + str(last)].value).strip(), re.I):
+        return set()
+    _value(ws, d + str(last))
+    cols = {c.column_letter for c in ws[last] if c.value is not None} - {d}
+    if q not in cols or len(cols) < 2:
+        return set()
+    for col in cols:
+        if col != q and _value(ws, col + str(h)).casefold() not in {
+            "cartons",
+            "pallets",
+            "箱数",
+            "托数",
+        }:
+            return set()
+        values = []
+        for n in [*sorted(seen), last]:
+            text = _value(ws, col + str(n))
+            if not re.fullmatch(r"[0-9]{1,15}(?:\.[0-9]{1,8})?", text):
+                return set()
+            values.append(Decimal(text))
+        require(sum(values[:-1]) == values[-1], f"{col}{last} 与明细和不符")
+    return {last}
+
+
 def _reserved_tail(ws, blocks, seen):
     """Recognize only an empty formula tail closed by an exact same-column SUM.
 
@@ -246,6 +301,18 @@ def verify(data, plan, items, *, expected_header=None):
     try:
         ws = book[plan["sheet"]]
         evidence = check_headers(ws, plan["blocks"], expected_header, _value, _unit)
+        if plan["blocks"][0].get("op") == "piece_text":
+            b = plan["blocks"][0]
+            rows = {i["source_row"] for i in items}
+            require(
+                all(
+                    c.row in rows and c.column_letter in {b["description"], b["quantity"]}
+                    for row in ws.iter_rows()
+                    for c in row
+                    if c.value is not None
+                ),
+                "无表头件数模式不允许表头、其他列或未覆盖内容",
+            )
         seen = set()
         headers = {}
         cursor = 0
@@ -290,6 +357,7 @@ def verify(data, plan, items, *, expected_header=None):
             if any("op" in b for b in plan["blocks"])
             else _reserved_tail(ws, plan["blocks"], seen)
         )
+        packing_totals = _packing_summary(ws, plan["blocks"], seen)
         part_columns = {b["column"] for b in plan["blocks"] if b.get("op") == "parts"}
         ignored = []
         for row in ws.iter_rows():
@@ -300,7 +368,7 @@ def verify(data, plan, items, *, expected_header=None):
             if not cells:
                 continue
             ignored.append(n)
-            if n in reserved or n in groups:
+            if n in reserved or n in groups or n in packing_totals:
                 continue
             for c in cells:
                 if c.column_letter in part_columns and re.search(
@@ -332,6 +400,11 @@ def verify(data, plan, items, *, expected_header=None):
                         for b in plan["blocks"]
                     ):
                         raise PricingError(f"未映射的可能数量 {c.coordinate}，请核对漏行")
+        for item in items:
+            if re.fullmatch(r"[MМ]\s*\d+(?:[.,]\d+)?", item["description_raw"], re.I):
+                match = re.fullmatch(r"DIN\s*(\d{3,6})(?:\s+ZP)?", item.get("group", ""), re.I)
+                if match:
+                    item.update(size=item["description_raw"], standard="DIN " + match[1])
         return dict(
             sheet=ws.title,
             other_sheets=[s for s in book.sheetnames if s != ws.title],
@@ -339,7 +412,7 @@ def verify(data, plan, items, *, expected_header=None):
             review_only=True,
             review="请核对未映射行、其他表、单位与商品语义",
             skipped_rows=ignored,
-            reserved_and_total_rows=sorted(reserved),
+            reserved_and_total_rows=sorted(reserved | packing_totals),
             group_evidence=[groups[n] for n in sorted(groups)],
             quantity_headers=evidence,
             verified_weight_totals=sorted(totals),
