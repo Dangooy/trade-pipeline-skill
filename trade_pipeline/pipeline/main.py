@@ -7,6 +7,7 @@ pipeline/main.py — MVP 主编排脚本
 用法:
   python -m trade_pipeline --input <询价单.xlsx> --order <订单号> --buyer <buyer_id>
 """
+from copy import deepcopy
 import argparse
 import hashlib
 import json
@@ -21,6 +22,7 @@ from typing import Callable
 import yaml
 
 from trade_pipeline.extractors.excel_extractor import extract
+from trade_pipeline.validation.workbook_gate import verify_generated
 from trade_pipeline.paths import config_path, demo_config_path, output_root
 from trade_pipeline.models.amounts import PricingError, invoice_quantity_unit
 from trade_pipeline.understanding.llm_parser import parse
@@ -252,7 +254,78 @@ def _write_quotation(model, config: dict, output_dir: str, order_no: str,
     return quote_path, quote_info
 
 
-def _write_trade_docs(model, config: dict, output_dir: str, order_no: str,
+def _lock_output(stack, root):
+    lock = stack.enter_context((root / ".price-update.lock").open("a+b"))
+    if os.name == "nt":
+        import msvcrt
+        lock.seek(0)
+        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _write_trade_docs(model, config, output_dir, order_no, total_steps, packing_review=None,
+                      *, allow_draft=False):
+    """Never replace any formal workbook before the complete set passes read-back."""
+    root = Path(output_dir)
+    result = {"outputs": {}, "warnings": [], "errors": []}
+    try:
+        if not order_no or Path(order_no).name != order_no or order_no in {".", ".."}:
+            raise ValueError("订单编号不能包含路径")
+        with ExitStack() as stack:
+            _lock_output(stack, root)
+            stage = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=root)))
+            snapshot = deepcopy((model, config, packing_review))
+            draft = allow_draft and bool(model.items) and all(i.unit_price is None for i in model.items)
+            suffix = "_DRAFT" if draft else ""
+            targets = [root / f"{order_no}{suffix}_{role}.xlsx" for role in ("pi", "ci", "pl")]
+            revisions = {p: _file_revision(p) for p in targets}
+            rendered = _render_trade_docs(model, config, str(stage), order_no, total_steps, packing_review)
+            out = rendered["outputs"]
+            review = out.pop("packing_review_json", None)
+            if review:
+                target = root / Path(review).name
+                _commit_files([(Path(review), target)])
+                result["outputs"]["packing_review_json"] = str(target)
+            result["warnings"].extend(w.replace(str(stage), str(root)) for w in rendered["warnings"])
+            result["errors"].extend(rendered["errors"])
+            if result["errors"]:
+                return result
+            if order_no != snapshot[0].order.order_no:
+                raise ValueError("订单编号不一致")
+            roles = ("pi", "ci") if draft and review else ("pi", "ci", "pl")
+            files = []
+            for role in roles:
+                src = stage / f"{order_no}_{role}.xlsx"
+                if src.is_symlink() or str(src) != out.get(f"{role}_xlsx"):
+                    raise ValueError(f"{role} 缺失或路径不符")
+                target = root / src.name
+                if draft:
+                    from openpyxl import load_workbook
+                    wb = load_workbook(src)
+                    ws = wb.active
+                    ws["A1"] = "DRAFT / 内部草稿 · " + str(ws["A1"].value or "")
+                    ws.oddHeader.center.text = "DRAFT - NOT FOR ISSUE"
+                    wb.save(src)
+                    wb.close()
+                    target = root / f"{order_no}_DRAFT_{role}.xlsx"
+                files.append((src, target))
+            if not (draft and review):
+                verify_generated(snapshot[0], snapshot[1], stage, snapshot[2], draft=draft)
+            if any(_file_revision(p) != old for p, old in revisions.items()):
+                raise ValueError("运行期间已有单据发生变化，请重新核对")
+            _commit_files(files)
+            result["outputs"].update({f"{k}_xlsx": str(t) for k, (_, t) in zip(roles, files)})
+            if draft:
+                result["draft_only"] = True
+                result["warnings"].append("内部无价草稿，禁止签发")
+    except Exception as exc:
+        result["errors"].append(f"整组核验失败，未签发: {exc}")
+    return result
+
+
+def _render_trade_docs(model, config: dict, output_dir: str, order_no: str,
                       total_steps: int, packing_review=None) -> dict:
     """Steps 6-8: PI + PL + CI generation.
 
@@ -283,7 +356,7 @@ def _write_trade_docs(model, config: dict, output_dir: str, order_no: str,
     if not _check_weight_completeness(model.items):
         try:
             _, _summary = compute_packing_summary(
-                model.items, config, review=packing_review)
+                model.items, config, review=packing_review, preserve_net=True)
             apply_packing_summary_to_derived(model, _summary)
         except Exception as e:
             msg = f"出单前装箱预算失败（重量齐全却算崩）: {type(e).__name__}: {e}"
@@ -301,13 +374,13 @@ def _write_trade_docs(model, config: dict, output_dir: str, order_no: str,
         print(f"      PI No.: {pi_info['pi_number']} | 产品: {pi_info['items']} 条")
     except Exception as e:
         msg = f"PI 生成失败: {type(e).__name__}: {e}"
-        results["warnings"].append(msg)
+        results["errors"].append(msg)
         print(f"      ⚠ {msg}")
 
     # PL 先于 CI：回写 model.derived.total_gross_weight，供 CI 读真值（T1）。
     print(f"[7/{total_steps}] 生成 PL 装箱单")
     pl_writer = PLWriter(model, config)
-    pl_kwargs = {}
+    pl_kwargs = {"preserve_net": True}
     if packing_review is not None:
         pl_kwargs["packing_review"] = packing_review
     pl_result = None
@@ -321,7 +394,7 @@ def _write_trade_docs(model, config: dict, output_dir: str, order_no: str,
             print(f"      → {pl_result.get('pl_path', '')}")
         else:
             err = pl_result.get("error") or pl_result.get("stderr", "未知错误")
-            results["warnings"].append(f"PL 生成失败: {err}")
+            results["errors"].append(f"PL 生成失败: {err}")
             print(f"      ⚠ PL 生成失败: {err}")
     except Exception as e:
         from trade_pipeline.writers.pl_writer_lite import PackingInfoMissingError
@@ -349,7 +422,7 @@ def _write_trade_docs(model, config: dict, output_dir: str, order_no: str,
             print(f"      ⚠ {msg}")
         else:
             msg = f"PL 生成异常: {type(e).__name__}: {e}"
-            results["warnings"].append(msg)
+            results["errors"].append(msg)
             print(f"      ⚠ {msg}")
 
     # CI 在 PL 之后：读 model.derived.total_gross_weight 真值（T1）。
@@ -374,17 +447,17 @@ def _write_trade_docs(model, config: dict, output_dir: str, order_no: str,
             print(f"      ⚠ {msg}")
     except Exception as e:
         msg = f"CI 生成失败: {type(e).__name__}: {e}"
-        results["warnings"].append(msg)
+        results["errors"].append(msg)
         print(f"      ⚠ {msg}")
 
     # 跨单校验：CI 毛重必须等于 PL 毛重（T1）；净重同理（B3）。
     gw_warn = check_ci_pl_gross_weight(ci_info, pl_result)
     if gw_warn:
-        results["warnings"].append(gw_warn)
+        results["errors"].append(gw_warn)
         print(f"      ⚠ {gw_warn}")
     nw_warn = check_ci_pl_net_weight(ci_info, pl_result)
     if nw_warn:
-        results["warnings"].append(nw_warn)
+        results["errors"].append(nw_warn)
         print(f"      ⚠ {nw_warn}")
 
     return results
@@ -411,10 +484,10 @@ def run(
     config_file: str | None = None,
 ) -> dict:
     options = locals().copy()
+    if not order_no or Path(order_no).name != order_no or order_no in {".", ".."}:
+        raise ValueError("订单编号不能包含路径")
     if not check_only:
         return _run(**options)
-    if not order_no or Path(order_no).name != order_no:
-        raise ValueError("订单编号不能包含路径")
     target = Path(output_dir) if output_dir else output_root() / order_no
     target.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=target) as stage:
@@ -617,8 +690,9 @@ def _run(
     if not quote_only and not block_trade_docs:
         trade_results = _write_trade_docs(
             model, config, output_dir, order_no, total_steps,
-            packing_review=packing_review_obj,
+            packing_review=packing_review_obj, allow_draft=not precheck,
         )
+        results["draft_only"] = trade_results.get("draft_only", False)
         results["outputs"].update(trade_results["outputs"])
         results["warnings"].extend(trade_results["warnings"])
         results["errors"].extend(trade_results["errors"])
@@ -627,7 +701,9 @@ def _run(
     results["success"] = not block_trade_docs and not results["errors"]
     print()
     print("=" * 60)
-    if block_trade_docs:
+    if results.get("draft_only"):
+        print("仅生成内部无价草稿，禁止签发")
+    elif block_trade_docs or results["errors"]:
         print(f"⚠ 报价单已生成，但 PI/CI/PL 因检查错误被跳过！订单: {order_no}")
     elif quote_only:
         print(f"✅ 报价单已生成！订单: {order_no}")
@@ -672,14 +748,7 @@ def run_price_update(
         protected.add(Path(packing_review_path).resolve())
     try:
         with ExitStack() as stack:
-            lock = stack.enter_context((root / ".price-update.lock").open("a+b"))
-            if os.name == "nt":
-                import msvcrt
-                lock.seek(0)
-                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _lock_output(stack, root)
             stage = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=root)))
             order = OrderModel.from_json(str(model_file)).order.order_no
             if not order or Path(order).name != order or order in {".", ".."}:
@@ -929,7 +998,7 @@ def _stage_price_update(
     if not _check_weight_completeness(model.items):
         try:
             _, _summary = compute_packing_summary(
-                model.items, config, review=packing_review_obj)
+                model.items, config, review=packing_review_obj, preserve_net=True)
             apply_packing_summary_to_derived(model, _summary)
         except Exception as e:
             msg = f"出单前装箱预算失败（重量齐全却算崩）: {type(e).__name__}: {e}"
@@ -937,6 +1006,7 @@ def _stage_price_update(
             result.setdefault("errors", []).append(msg)
             return result  # 不继续 PI/PL/CI
 
+    snapshot = deepcopy((model, config, packing_review_obj))
     # PI
     pi_path = str(Path(output_dir) / f"{model.order.order_no}_pi.xlsx")
     try:
@@ -954,7 +1024,7 @@ def _stage_price_update(
     pl_result = None
     try:
         pl_writer = PLWriter(model, config)
-        pl_kwargs = {}
+        pl_kwargs = {"preserve_net": True}
         if packing_review_obj is not None:
             pl_kwargs["packing_review"] = packing_review_obj
         pl_result = pl_writer.write(pl_path, **pl_kwargs)
@@ -1022,6 +1092,13 @@ def _stage_price_update(
         print(f"  ⚠ {nw_warn}")
 
     if not result["errors"]:
+        try:
+            verify_generated(snapshot[0], snapshot[1], output_dir, snapshot[2])
+            if model.order != snapshot[0].order or model.items != snapshot[0].items:
+                raise ValueError("写入期间订单或商品被修改")
+        except Exception as exc:
+            result["errors"].append(f"整组核验失败，未签发: {exc}")
+            return result
         model.to_json(model_path)
     return result
 

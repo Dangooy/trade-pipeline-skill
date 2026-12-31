@@ -1,6 +1,6 @@
 ---
 name: trade-pipeline-run
-description: "核对 Excel 客户询价、区分本次与历史数量、逐段核对陌生表格和同格多项、整理规格和数量单位、生成报价单或 PI/CI/PL、回写本单价格。Use for RFQ review, quotation, trade documents and price updates. Start with a local read-only preview for inquiry review."
+description: "核对 Excel 客户询价、区分本次与历史数量、逐段核对陌生表格和同格多项、整理规格和数量单位、复核 DIN 历史订单与跨托拆行、生成报价单或 PI/CI/PL、回写本单价格。Use for RFQ review, quotation, trade documents and price updates. Start with a local read-only preview for inquiry review."
 ---
 
 # Trade Pipeline 单证操作
@@ -35,6 +35,10 @@ description: "核对 Excel 客户询价、区分本次与历史数量、逐段�
 
 ### 历史订单与出运复核
 
+分阶段回放时，先固定信息截止时间和原件摘要。仅向当前阶段提供当时可得的证据。保存本阶段输出后再开放下一阶段。实际历史单证留到对应结果锁定后对照。不能从后续成交价格、装箱单或验收记录倒推前面的缺失字段。
+
+对于按 DIN 分组的 Excel，可按[列映射说明](../../../docs/shipment-review.md#din-excel)运行 `python -m trade_pipeline.validation.din_review plan.json`，分别做原始询价辅助预览和历史三单复核。先核对文件、订单、表头、单位和范围。检查 pending、notes、formula_cache 和规格原文，尤其是材质、硬度、表面处理及细牙。遇到歧义停止，不能拿候选规格键代替客户确认。
+
 历史回放按邮件时间逐阶段封存结果。报价前没有价格依据时留空，后补历史价格需注明条件。核验各行金额、分组小计和表尾总额，保留文件原值和独立复算值。区分原始 PI、签回版、出运版、客户结算修订和收货记录，保留日期及原件来源。不得以新文件覆盖旧版本，不得将验收差额与出运前留货合并计作到货短数。
 
 要核对已存在的单证，先从各自原件分别整理同一订单的版本记录。每行键含标准、规格、牙距、型式及区分行所需的其他属性。逐张检查合计、隐藏行、公式缓存和坐标覆盖，不能从 PI 复制数量作为 PL 的实装证据。缺记录、推算值、混合单位或无法判定行归属时单列待核。出运与结算分别执行以下只读命令。拿到验收数量后，可按核对说明增加 receipts，分别验证已开票量与未发量，排查重复补货。
@@ -43,7 +47,7 @@ description: "核对 Excel 客户询价、区分本次与历史数量、逐段�
 python -m trade_pipeline.validation.shipment_review records.json
 ~~~
 
-输入示例见 [核对说明](../../../docs/shipment-review.md)。CI 对照 PI 的数量、折算单价，PL 跨托合并后逐规格对照 CI 的数量与净重。对重量计价的单据按净重核验。同单不同版本的差异逐项说明。返回 0 仅表示所给记录内未发现差异，不代表实物正确，更不能自动签发。此命令独立运行，常规出单流程不会自动调用。
+输入示例见 [核对说明](../../../docs/shipment-review.md)。CI 对照 PI 的数量、折算单价，PL 跨托合并后逐规格对照 CI 的数量与净重。对重量计价的单据按净重核验。同单不同版本的差异逐项说明。返回 0 仅表示所给记录内未发现差异，不代表实物正确，更不能自动签发。历史复核命令独立运行。新生成的三单另有强制回读校验。
 
 ## 只读预览
 
@@ -145,3 +149,8 @@ python -m trade_pipeline --price-update "quotation.xlsx" --model "order_model.js
 ~~~
 
 据实列出本次生成或修改的文件、未生成的项目与原因。原样提示降级、截断和复核警告。PI、CI 或装箱单生成后提醒人工复核买卖方、税号、金额、付款信息、箱数和重量。未经明确授权不发送。
+
+
+## 出单失败处理
+
+直接生成和价格回写都会先暂存，再按写入前的订单逐行核对三份工作簿。检查型号、单位、数量、重量、单价、金额公式、合计及装箱数据。任一处报错均停止整组交付，引用报错的单据和坐标，核查源数据，修正后重跑。旧文件不代表本次成功。只认本轮返回的路径。出现 draft_only 或 DRAFT 仅为内部无价草稿，禁止签发。自动装箱的每箱均重、箱数和毛重属于预算，出货前还须核对实际装箱记录。
