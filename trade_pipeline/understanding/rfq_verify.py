@@ -359,6 +359,9 @@ def verify(data, plan, items, *, expected_header=None):
         cursor = 0
         totals = set()
         conflicts = []
+        from .rfq_sections import sections
+
+        compound, notes, rates = sections(ws, plan["blocks"], _value)
         groups = {}
         for b in plan["blocks"]:
             begin = cursor
@@ -388,7 +391,9 @@ def verify(data, plan, items, *, expected_header=None):
                         cursor += 1
                     seen.add(n)
             conflicts.extend(_weight_conflicts(ws, b, items[begin:cursor]))
-            marked = group_evidence(ws, b, _value)
+            marked = (
+                {j: compound[j] for j in b["groups"]} if compound else group_evidence(ws, b, _value)
+            )
             require(groups.keys().isdisjoint(marked), "分组重复")
             groups.update(marked)
             if b.get("op") == "kg_total":
@@ -420,6 +425,7 @@ def verify(data, plan, items, *, expected_header=None):
             if any("op" in b for b in plan["blocks"])
             else _reserved_tail(ws, plan["blocks"], seen)
         )
+        reserved.update(notes)
         packing_totals = _packing_summary(ws, plan["blocks"], seen)
         part_columns = {b["column"] for b in plan["blocks"] if b.get("op") == "parts"}
         ignored = []
@@ -503,6 +509,7 @@ def verify(data, plan, items, *, expected_header=None):
             quantity_headers=evidence,
             verified_weight_totals=sorted(totals),
             weight_conflicts=conflicts,
+            **({"section_rates": rates} if rates else {}),
             items=items,
         )
     finally:

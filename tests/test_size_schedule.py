@@ -177,3 +177,15 @@ def test_form_requires_all_rows_and_keeps_title(tmp_path):
     s["B6"] = "Washer DIN 555 Form B"
     with pytest.raises(PricingError):
         run()
+
+
+def test_zero_amount_marker(tmp_path):
+    def change(value):
+        return sample(tmp_path, lambda w, b: w.__setitem__("E7", value))
+
+    preview = execute(*change(0))
+    assert preview["schedule_notes"][-1]["cell"] == "E7"
+    assert preview["blank_quantities"][0]["quantity_cell"] == "C5"
+    for invalid in [False, 1, "0", "=SUM(E4:E6)"]:
+        with pytest.raises(PricingError):
+            execute(*change(invalid))

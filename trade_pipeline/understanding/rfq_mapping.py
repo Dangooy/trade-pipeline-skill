@@ -297,7 +297,7 @@ def verified_mapping(path, plan_file, *, expected_unit, expected_header):
         expected_unit=expected_unit,
         expected_header=expected_header,
         blocks=blocks,
-        pricing_headers=price_evidence,
+        pricing_headers=price_evidence + preview.get("section_rates", []),
         preview=preview,
     )
 

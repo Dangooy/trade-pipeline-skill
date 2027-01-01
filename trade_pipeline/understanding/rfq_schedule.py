@@ -102,6 +102,17 @@ def verify_schedule(ws, blocks, items, read):
         require(n <= end, f"第 {n} 行在合计之后仍有内容")
         label = str(cells[0].value or "").strip()
         if n == end:
+            if weight and names[4] == "итого cny" and ws[f"E{end}"].value is not None:
+                require(
+                    all(
+                        ws[f"E{i}"].value is None
+                        or (ws[f"E{i}"].data_type == "n" and ws[f"E{i}"].value == 0)
+                        for i in range(h + 1, end + 1)
+                    ),
+                    "金额列含非零或非数值，须核对",
+                )
+                raw = [c for c in raw if c.column_letter != "E"]
+                notes.append(dict(cell=f"E{end}", text="zero amount marker"))
             require(
                 (
                     re.fullmatch(r"TOTAL:?|合计", label, re.I)

@@ -58,6 +58,7 @@ def decision(root, record):
 
 
 def recheck(root, record):
+    require(record.get("review_schema") == "sections-v2", "映射校验规则已更新，请重新核对")
     require(
         "decision_sha256" in record and record["decision_sha256"] == decision(root, record),
         "核对版本或确认记录变更，请重新核对",

@@ -69,6 +69,7 @@ def prepare(source, plan, unit, header=None, *, confirmed_blanks=None):
     for field in ("currencies", "modes"):
         values = {v for entry in record["pricing_headers"] for v in entry[field]}
         require(len(values) <= 1, "计价表头冲突，暂停报价")
+    record["review_schema"] = "sections-v2"
     record["decision_sha256"] = decision(_store(), record)
     raw = _encode(record)
     key = hashlib.sha256(raw).hexdigest()

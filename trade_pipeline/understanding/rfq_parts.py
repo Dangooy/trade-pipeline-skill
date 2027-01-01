@@ -254,6 +254,16 @@ def group_evidence(ws, block, read):
             )
             if not re.search(prefix + r"\s*" + re.escape(match[1]) + r"(?![\d-])", sample):
                 unresolved.append((desc + str(n), "标准号无明细佐证"))
+            # A match on the first detail cannot authorize a conflicting later row.
+            for detail in sorted(lines):
+                row_text = read(ws, desc + str(detail)).upper()
+                codes = re.findall(r"\b(DIN|ISO|ГОСТ)\s*(\d+(?:-\d+)?)\b", row_text)
+                require(
+                    all(
+                        re.fullmatch(prefix, family) and code == match[1] for family, code in codes
+                    ),
+                    f"第 {detail} 行标准号与分组冲突，请核对原件",
+                )
         elif size:
             require(re.search(r"M ?" + size[1] + r"(?![\d.,])", sample), f"第 {n} 行尺寸无明细佐证")
         elif (
