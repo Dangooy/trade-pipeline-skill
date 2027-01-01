@@ -164,6 +164,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("workspace", type=Path)
     actions = parser.add_subparsers(dest="action", required=True)
+    rfq = actions.add_parser("rfq")
+    rfq.add_argument("source", type=Path)
     actions.add_parser("locate")
     actions.add_parser("prepare")
     for action in ("inspect", "draft"):
@@ -214,6 +216,13 @@ def main():
         print(str(config))
         return 0
     root.mkdir(parents=True, exist_ok=True)
+    if args.action == "rfq":
+        with workspace_lock(root):
+            engine, python = prepare(root, dedicated=True)
+        return subprocess.call([
+            str(python), "-E", "-s", "-B", "-m", "trade_pipeline", "rfq",
+            str(args.source.resolve(strict=True)),
+        ], cwd=engine)
     if args.action == "documents":
         with workspace_lock(root):
             engine, python = prepare(root, dedicated=True)

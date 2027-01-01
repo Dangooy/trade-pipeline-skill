@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.0+dj.1] 2027-01-01
+
+- DJ 内部版，新增只读询价入口、分组和计价复核、核对快照与独立确认。正式单证仍需人工批准。
+- 使用新目录并行安装。旧配置不覆盖，旧映射快照需重新核对。详见 docs/internal-release.md。
+- 此内部构建不改变上游公开版本、市场版本或 main 分支。
+
 ## [1.6.5]
 
 - 优先读取并回填本次单价，跳过历史价格。列位置变化仍可识别，重复表头、当次单价空白、币种冲突或未知单位会拦住受影响的正式出单。

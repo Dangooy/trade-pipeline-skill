@@ -80,8 +80,18 @@ def build_python_runtime():
     return archive, integrity
 
 
-def build(output: Path, engine_repo: Path = ROOT) -> None:
-    archive = subprocess.check_output(["git", "archive", ENGINE, *ASSETS], cwd=engine_repo)
+def build(output: Path, engine_repo: Path = ROOT, *, internal=False) -> None:
+    if internal:
+        # Only use an isolated, clean checkout. Never package a user workspace.
+        import yaml
+        if engine_repo.resolve() != ROOT.resolve() or subprocess.check_output(
+            ["git", "status", "--porcelain", "--untracked-files=no"], cwd=ROOT
+        ):
+            raise ValueError("Build from a clean release checkout")
+        cfg = yaml.safe_load((ROOT / "trade_pipeline/config/config.yaml").read_bytes())
+        if cfg.get("sellers") or cfg.get("buyers"):
+            raise ValueError("Expected empty entity templates")
+    archive = subprocess.check_output(["git", "archive", "HEAD" if internal else ENGINE, *ASSETS], cwd=engine_repo)
     runtime, integrity = build_python_runtime()
     with tarfile.open(fileobj=io.BytesIO(archive)) as tar, tempfile.TemporaryDirectory() as tmp:
         engine = Path(tmp)
@@ -93,9 +103,13 @@ def build(output: Path, engine_repo: Path = ROOT) -> None:
         for item in sorted(tar, key=lambda item: item.name):
             if not item.isfile():
                 continue
+            if internal and item.name.startswith("trade_pipeline/") and not (
+                item.name.endswith(".py") or item.name == "trade_pipeline/config/config.yaml"
+            ):
+                continue
             if item.name == "requirements.txt":
                 data = (ROOT / "workbuddy" / "requirements.txt").read_bytes()
-            elif item.name in ENGINE_UPDATES:
+            elif not internal and item.name in ENGINE_UPDATES:
                 data = (ROOT / item.name).read_bytes()
             else:
                 data = tar.extractfile(item).read()
@@ -126,6 +140,9 @@ def build(output: Path, engine_repo: Path = ROOT) -> None:
 
         with zipfile.ZipFile(output, "x", compression=zipfile.ZIP_DEFLATED) as package:
             package.write(ROOT / "workbuddy/SKILL.md", "SKILL.md")
+            if internal:
+                for doc in ("internal-release.md", "integration-rc1.md"):
+                    package.write(ROOT / "docs" / doc, "references/" + doc)
             for name in ("prepare_engine.py", "business.py", "intake.py", "formal.py", "approval.py",
                          "documents.py", "actuals.py", "order_store.py", "workbook_output.py",
                          "python_runtime.py", "delivery.py"):
@@ -143,5 +160,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--engine-repo", type=Path, default=ROOT)
+    parser.add_argument("--internal", action="store_true")
     args = parser.parse_args()
-    build(args.output, args.engine_repo)
+    build(args.output, args.engine_repo, internal=args.internal)

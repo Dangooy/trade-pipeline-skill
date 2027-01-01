@@ -32,9 +32,7 @@ def _encode(record):
     return json.dumps(record, sort_keys=True, ensure_ascii=False, allow_nan=False).encode()
 
 
-def prepare(source, plan, unit, header=None, *, confirmed_blanks=None):
-    require(unit in ("pcs", "kgs", "tons"), "需明确件、公斤或吨，不能用件替代对")
-    record = verified_mapping(source, plan, expected_unit=unit, expected_header=header)
+def check_scope(record, confirmed_blanks=None):
     review = record["preview"]
     require(not review["other_sheets"], "有其他工作表，整单范围待核对")
     blank_cells = [v["quantity_cell"] for v in review.get("blank_quantities", [])]
@@ -71,6 +69,12 @@ def prepare(source, plan, unit, header=None, *, confirmed_blanks=None):
         require(len(values) <= 1, "计价表头冲突，暂停报价")
     record["review_schema"] = "sections-v2"
     record["decision_sha256"] = decision(_store(), record)
+
+
+def prepare(source, plan, unit, header=None, *, confirmed_blanks=None):
+    require(unit in ("pcs", "kgs", "tons"), "需明确件、公斤或吨，不能用件替代对")
+    record = verified_mapping(source, plan, expected_unit=unit, expected_header=header)
+    check_scope(record, confirmed_blanks)
     raw = _encode(record)
     key = hashlib.sha256(raw).hexdigest()
     root = _store()

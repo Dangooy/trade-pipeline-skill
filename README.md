@@ -1,3 +1,5 @@
+> DJ 内部发行版 1.7.0+dj.1 请先阅读 [内部安装与回退说明](docs/internal-release.md)。以下公开发行记录仅供历史参考。
+
 # Trade Pipeline · 外贸单证管线
 
 [![CI status](https://github.com/Dangooy/trade-pipeline-skill/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Dangooy/trade-pipeline-skill/actions/workflows/ci.yml)
