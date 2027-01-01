@@ -55,6 +55,7 @@ def parts(text, n, b):
         end = match.end() if serial < len(matches) else len(text)
         yield dict(
             source_row=n,
+            source_fragment=text[pos : pos + left],
             description_raw=desc,
             quantity=int(digits),
             unit="pcs",
@@ -79,6 +80,7 @@ def check_parts(text, n, b, items):
         a, z = item["quantity_span"]
         require(
             start < a < z < end
+            and item["source_fragment"] == text[start:a]
             and item["part"] == idx
             and item["source_row"] == n
             and item["quantity_cell"] == item["description_cell"] == ref
@@ -96,6 +98,12 @@ def check_parts(text, n, b, items):
                 re.I,
             ),
             f"{ref} 可能混入其他数量或计价信息",
+        )
+        # A hyphen attached to a part number can introduce a numeric suffix.
+        # Never annex it as the thousands group just because a mapping says so.
+        require(
+            not (re.search(r"\s", text[a:z]) and re.search(r"\w[-–—]$", label)),
+            f"{ref} 型号后缀和千位分组边界冲突",
         )
         raw = text[a:z]
         require(

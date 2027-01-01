@@ -297,6 +297,46 @@ def _reserved_tail(ws, blocks, seen):
     return set()
 
 
+def _weight_conflicts(ws, block, rows):
+    """Cross-check only explicit kg per piece and ordered kg in the same block."""
+    header = block.get("header")
+    if not header or block.get("unit") != "pcs":
+        return []
+    unit, total = [], []
+    for cell in ws[header]:
+        title = re.sub(r"[\s,.()]+", "", str(cell.value).casefold())
+        if re.fullmatch(r"(?:unit)?(?:weight)?kg/pcs?", title):
+            unit.append(cell.column_letter)
+        if re.fullmatch(r"(?:order)?(?:qty|qtt|quantity)kgs?", title):
+            total.append(cell.column_letter)
+    if not unit or not total:
+        return []
+    require(len(unit) == len(total) == 1, "单重或总重列不唯一")
+    conflicts = []
+    for item in rows:
+        row = str(item["source_row"])
+        a, b = unit[0] + row, total[0] + row
+        if ws[a].value is None and ws[b].value is None:
+            continue
+        require(
+            all(ws[c].data_type == "n" and ws[c].value is not None for c in (a, b)),
+            f"{a}/{b} 单重和总重须为明确数值",
+        )
+        per, kg = (Decimal(_value(ws, c)) for c in (a, b))
+        calculated = Decimal(str(item["quantity"])) * per
+        if per <= 0 or kg <= 0 or kg != calculated:
+            conflicts.append(
+                dict(
+                    quantity_cell=item["quantity_cell"],
+                    per_cell=a,
+                    total_cell=b,
+                    calculated_kg=str(calculated),
+                    listed_kg=str(kg),
+                )
+            )
+    return conflicts
+
+
 def verify(data, plan, items, *, expected_header=None):
     book = load_workbook(BytesIO(data), data_only=False)
     try:
@@ -318,6 +358,7 @@ def verify(data, plan, items, *, expected_header=None):
         headers = {}
         cursor = 0
         totals = set()
+        conflicts = []
         groups = {}
         for b in plan["blocks"]:
             begin = cursor
@@ -346,6 +387,7 @@ def verify(data, plan, items, *, expected_header=None):
                             _check(ws, b, n, items[cursor], headers)
                         cursor += 1
                     seen.add(n)
+            conflicts.extend(_weight_conflicts(ws, b, items[begin:cursor]))
             marked = group_evidence(ws, b, _value)
             require(groups.keys().isdisjoint(marked), "分组重复")
             groups.update(marked)
@@ -416,6 +458,15 @@ def verify(data, plan, items, *, expected_header=None):
                     for b in plan["blocks"]
                 ):
                     continue
+                # Only a verified header may contain a bare currency/MPCS rate.
+                rate = re.fullmatch(r"([A-Z]{3})\s*/\s*1000\s*PCS", str(c.value).strip().upper())
+                if (
+                    rate
+                    and rate[1] in CURRENCIES
+                    and any(b.get("header") == n for b in plan["blocks"])
+                ):
+                    _value(ws, c.coordinate)
+                    continue
                 if re.fullmatch(
                     r"(?:FOB\s+)?(?:unit\s+)?price\s*/\s*1000\s*pcs", str(c.value).strip(), re.I
                 ):
@@ -451,6 +502,7 @@ def verify(data, plan, items, *, expected_header=None):
             group_evidence=[groups[n] for n in sorted(groups)],
             quantity_headers=evidence,
             verified_weight_totals=sorted(totals),
+            weight_conflicts=conflicts,
             items=items,
         )
     finally:

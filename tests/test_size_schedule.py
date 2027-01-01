@@ -67,7 +67,50 @@ def test_blank_is_not_zero(tmp_path, monkeypatch):
     for confirmed in (None, "C4", "C5,C7", "C5,C5"):
         with pytest.raises(PricingError):
             prepare(src, p, "kgs", confirmed_blanks=confirmed)
-    assert prepare(src, p, "kgs", confirmed_blanks="C5")["confirmed_exclusions"] == ["C5"]
+    from trade_pipeline.pipeline.review_quote import _load
+    from hashlib import sha256
+
+    with pytest.raises(PricingError, match="独立确认"):
+        prepare(src, p, "kgs", confirmed_blanks="C5")
+    root = tmp_path / "private" / "decisions"
+    root.mkdir(parents=True)
+    source = snapshot(src)[1]
+    path = root / (source + ".json")
+    evidence = dict(
+        source_sha256=source,
+        plan_sha256=sha256(p.read_bytes()).hexdigest(),
+        sheet=r["sheet"],
+        cells=["C5"],
+        reviewer="test",
+        evidence_ref="fixture",
+        confirmed_at="2025-01-01T12:00:00+08:00",
+        decision="EXCLUDE_BLANKS",
+    )
+    for key, bad in [
+        ("decision", "HOLD"),
+        ("decision", "CONFLICT"),
+        ("sheet", "other"),
+        ("plan_sha256", "wrong"),
+        ("cells", ["C4"]),
+        ("reviewer", " "),
+        ("confirmed_at", "2025-01-01"),
+        ("source_sha256", "other"),
+        ("evidence_ref", ""),
+    ]:
+        path.write_text(json.dumps({**evidence, key: bad}))
+        with pytest.raises(PricingError):
+            prepare(src, p, "kgs", confirmed_blanks="C5")
+    path.write_text(json.dumps(evidence))
+    receipt = prepare(src, p, "kgs", confirmed_blanks="C5")
+    assert receipt["confirmed_exclusions"] == ["C5"]
+    _load(src, receipt["review_id"])
+    for change in [dict(decision="CONFLICT"), dict(evidence_ref="new")]:
+        path.write_text(json.dumps({**evidence, **change}))
+        with pytest.raises(PricingError):
+            _load(src, receipt["review_id"])
+    path.unlink()
+    with pytest.raises(PricingError):
+        _load(src, receipt["review_id"])
     assert execute(*sample(tmp_path, tons=True))["filled_total"] == "3.25"
 
 

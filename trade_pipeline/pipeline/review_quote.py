@@ -21,6 +21,7 @@ from ..understanding.rfq_mapping import snapshot, verified_mapping
 from ..understanding.rfq_parts import require
 from ..validation.engine import validate_order
 from ..writers.quote_writer import QuoteWriter
+from .review_gate import decision, recheck
 
 
 def _store():
@@ -61,6 +62,14 @@ def prepare(source, plan, unit, header=None, *, confirmed_blanks=None):
         covered.update(groups)
     unexplained = sorted(set(review["skipped_rows"]) - covered)
     require(not unexplained, f"有未解释行，暂停报价：{unexplained[:20]}")
+    require(
+        not review.get("weight_conflicts"),
+        f"件重冲突，暂停报价：{review.get('weight_conflicts', [])[:3]}",
+    )
+    for field in ("currencies", "modes"):
+        values = {v for entry in record["pricing_headers"] for v in entry[field]}
+        require(len(values) <= 1, "计价表头冲突，暂停报价")
+    record["decision_sha256"] = decision(_store(), record)
     raw = _encode(record)
     key = hashlib.sha256(raw).hexdigest()
     root = _store()
@@ -87,6 +96,7 @@ def _load(source, key):
     require(hashlib.sha256(raw).hexdigest() == key, "快照已变更，请重新核对")
     record = json.loads(raw)
     require(snapshot(source)[1] == record["source_sha256"], "原件已变更，请重新核对")
+    recheck(_store(), record)
     return record
 
 
@@ -170,6 +180,7 @@ def check_mapped_rows(model, ws, positions):
     require(isinstance(evidence, dict), "缺少映射依据")
     record = evidence["record"]
     require(hashlib.sha256(_encode(record)).hexdigest() == evidence["review_id"], "映射依据已修改")
+    recheck(_store(), record)
     require(evidence["price_unit"] == model.order.price_unit, "映射报价计价口径已修改")
     originals = dict(zip(evidence["item_uuids"], record["preview"]["items"], strict=True))
     require(
